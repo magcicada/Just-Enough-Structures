@@ -17,8 +17,10 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,10 +40,13 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
 //? if >=1.21 {
 /*import com.mojang.serialization.JsonOps;
 import net.minecraft.resources.RegistryOps;
 *///?} else {
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import net.minecraft.nbt.TagParser;
 import net.minecraft.world.level.storage.loot.LootDataType;
 //?}
 import net.minecraft.world.level.levelgen.structure.Structure;
@@ -59,12 +64,21 @@ import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
  */
 public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStructure,
                         Map<ResourceLocation, Set<ResourceLocation>> itemsByTable,
-                        Map<ResourceLocation, Set<ResourceLocation>> placedByStructure) {
+                        Map<ResourceLocation, Set<ResourceLocation>> placedByStructure,
+                        Map<ResourceLocation, Map<ResourceLocation, Set<String>>> kindsByTable) {
 
     public LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStructure, Map<ResourceLocation, Set<ResourceLocation>> itemsByTable) {
         this(tablesByStructure, itemsByTable, Map.of());
     }
 
+    public LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStructure, Map<ResourceLocation, Set<ResourceLocation>> itemsByTable,
+                     Map<ResourceLocation, Set<ResourceLocation>> placedByStructure) {
+        this(tablesByStructure, itemsByTable, placedByStructure, Map.of());
+    }
+
+    /** How often a build hands on the scan so far while it generates structures with pools, to be kept in case it's cut short. */
+    private static final long SO_FAR_EVERY_NANOS = 60_000_000_000L;
+    private static volatile long soFarEveryNanos = SO_FAR_EVERY_NANOS;
     /** Most layouts generated for a structure without pools to read. Different seeds pick different pieces. */
     private static final int MOST_LAYOUTS = 16;
     /**
@@ -122,19 +136,29 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
         });
     }
 
-    /**
-     * The same, also handing {@code early} the partial scan once the quick part is done: every
-     * structure's pools read, and the structures without pools generated. That is most of the loot,
-     * long before the rest have each been generated for what their code adds as it places them.
-     * {@code progress} counts finished structures, so those with pools only count once they've been
-     * generated.
-     */
+    /** The same, also handing {@code early} the partial scan once the quick part is done (see the next). */
     public static StructureScan scan(MinecraftServer server, List<ResourceLocation> ids, IntConsumer progress, BooleanSupplier cancelled,
                                      AtomicInteger failed, BiConsumer<ResourceLocation, CaptureResult> firstViews, Consumer<StructureScan> early) {
+        return scan(server, ids, progress, cancelled, failed, firstViews, early, sofar -> {
+        });
+    }
+
+    /**
+     * The same, also handing {@code early} the partial scan once the quick part is done: every
+     * structure's pools read, before anything is generated. That is most of the loot, long before the
+     * structures without pools are generated, and those with pools for what their code adds as it
+     * places them. {@code sofar} gets the scan so far about once a minute after that, while structures
+     * are generated. Both list the structures still to generate as ones to try again, so a copy kept
+     * on disk is gone on with by {@link #update} if the build is cut short. {@code progress} counts
+     * finished structures, so those with pools only count once they've been generated.
+     */
+    public static StructureScan scan(MinecraftServer server, List<ResourceLocation> ids, IntConsumer progress, BooleanSupplier cancelled,
+                                     AtomicInteger failed, BiConsumer<ResourceLocation, CaptureResult> firstViews, Consumer<StructureScan> early,
+                                     Consumer<StructureScan> sofar) {
         // Current container and spawner patches, which templates load with.
         Map<ResourceLocation, String> patches = templatePatches();
         // Reading other mods' pieces and loot tables can make vanilla complain on this thread.
-        return JesLog.quietly(() -> scanQuietly(server, ids, progress, cancelled, failed, patches, firstViews, early));
+        return JesLog.quietly(() -> scanQuietly(server, ids, progress, cancelled, failed, patches, firstViews, early, sofar));
     }
 
     /**
@@ -152,15 +176,19 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
      * {@code base} was made, and those it's keeping to try again, and keeps the rest. Null if cancelled.
      */
     public static StructureScan update(MinecraftServer server, StructureScan base, BooleanSupplier cancelled) {
+        return update(server, base, cancelled, done -> {
+        });
+    }
+
+    /** The same, with {@code progress} counting the structures generated again so far, of {@link #toGenerateAgain}. */
+    public static StructureScan update(MinecraftServer server, StructureScan base, BooleanSupplier cancelled, IntConsumer progress) {
         Map<ResourceLocation, String> now = templatePatches();
         Set<ResourceLocation> changed = base.changedTemplates(now);
         if (changed.isEmpty() && base.retry().isEmpty()) {
             return base;
         }
-        Set<ResourceLocation> affected = new TreeSet<>(base.placing(changed));
-        affected.addAll(base.retry());
-        StructureScan part = scan(server, new ArrayList<>(affected), done -> {
-        }, cancelled, new AtomicInteger());
+        Set<ResourceLocation> affected = generateAgain(base, changed);
+        StructureScan part = scan(server, new ArrayList<>(affected), progress, cancelled, new AtomicInteger());
         if (part == null) {
             return null;
         }
@@ -181,6 +209,27 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
     }
 
     /**
+     * Sets how often a build hands on the scan so far, for tests, and returns the old setting. A
+     * negative value restores the default.
+     */
+    public static long keepSoFarEvery(long nanos) {
+        long was = soFarEveryNanos;
+        soFarEveryNanos = nanos < 0 ? SO_FAR_EVERY_NANOS : nanos;
+        return was;
+    }
+
+    /** How many structures {@link #update} generates again for {@code base}. */
+    public static int toGenerateAgain(StructureScan base) {
+        return generateAgain(base, base.changedTemplates(templatePatches())).size();
+    }
+
+    private static Set<ResourceLocation> generateAgain(StructureScan base, Set<ResourceLocation> changedTemplates) {
+        Set<ResourceLocation> affected = new TreeSet<>(base.placing(changedTemplates));
+        affected.addAll(base.retry());
+        return affected;
+    }
+
+    /**
      * The index from a scan, with the items each table can give read from the loot tables as they are
      * now, and the items each structure places. What the scan kept from rolling a table is added
      * while the table is still as it was rolled.
@@ -193,9 +242,16 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
     public static LootIndex of(MinecraftServer server, StructureScan scan, Map<ResourceLocation, String> hashes) {
         return JesLog.quietly(() -> {
             Map<ResourceLocation, Set<ResourceLocation>> items = new TreeMap<>();
+            Map<ResourceLocation, Map<ResourceLocation, Set<String>>> kinds = new TreeMap<>();
             for (Set<ResourceLocation> structureTables : scan.tables().values()) {
                 for (ResourceLocation table : structureTables) {
-                    items.computeIfAbsent(table, t -> itemsIn(server, t, new HashSet<>()));
+                    if (!items.containsKey(table)) {
+                        items.put(table, itemsIn(server, table, new HashSet<>()));
+                        Map<ResourceLocation, Set<String>> given = kindsIn(server, table);
+                        if (!given.isEmpty()) {
+                            kinds.put(table, given);
+                        }
+                    }
                 }
             }
             scan.rolled().forEach((table, rolled) -> {
@@ -204,8 +260,77 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
                     read.addAll(rolled.items());
                 }
             });
-            return new LootIndex(scan.tables(), items, scan.placed());
+            // What loot modifiers name for a table is listed as it's read, before any rolls: most of
+            // what they add. The rolls show the rest.
+            LootModifiers.Listing modifiers = LootModifiers.read(server);
+            items.forEach((table, given) -> {
+                for (LootModifiers.Modifier m : modifiers.on(table)) {
+                    if (m.json() == null || !LootModifiers.listedBeforeRolls(m.json())) {
+                        continue;
+                    }
+                    given.addAll(m.items());
+                    for (ResourceLocation named : m.namedTables()) {
+                        given.addAll(itemsIn(server, named, new HashSet<>()));
+                    }
+                }
+            });
+            addIntegrations(server, items, kinds);
+            // Items another mod takes out of every chest are in none, whatever a table names, its rolls
+            // found before, or a structure places (RemovedItems).
+            items.values().forEach(RemovedItems::dropFrom);
+            kinds.values().forEach(given -> given.keySet().removeIf(RemovedItems::removed));
+            kinds.values().removeIf(Map::isEmpty);
+            Map<ResourceLocation, Set<ResourceLocation>> placed = new TreeMap<>();
+            scan.placed().forEach((structure, given) -> {
+                Set<ResourceLocation> kept = new TreeSet<>(given);
+                RemovedItems.dropFrom(kept);
+                if (!kept.isEmpty()) {
+                    placed.put(structure, kept);
+                }
+            });
+            return new LootIndex(scan.tables(), items, placed, kinds);
         });
+    }
+
+    /**
+     * Adds to each table what Loot Integrations adds to it as it's rolled, read from its map: what the
+     * tables it rolls into the table can give, as the index has them, or read from them, and their
+     * potions and named books (see {@link LootIntegrations}). Its picks are random each roll with a
+     * random of its own, so rolling shows a different few of them in each build. What the tables are
+     * read to give is used rather than worked out: its rolls are made in the real chest's place, where
+     * a table's checks of the place can pass, unlike in JES's rolls.
+     */
+    private static void addIntegrations(MinecraftServer server, Map<ResourceLocation, Set<ResourceLocation>> items,
+                                        Map<ResourceLocation, Map<ResourceLocation, Set<String>>> kinds) {
+        LootIntegrations.Listing integrations = LootIntegrations.read();
+        if (integrations.map().isEmpty()) {
+            return;
+        }
+        // What each table gives before anything is added, so a table added to and rolled into another
+        // doesn't pass on what it was given itself, which its own sources pass on already.
+        Map<ResourceLocation, Set<ResourceLocation>> given = new HashMap<>();
+        items.forEach((table, set) -> given.put(table, new TreeSet<>(set)));
+        Map<ResourceLocation, Map<ResourceLocation, Set<String>>> givenKinds = new HashMap<>();
+        kinds.forEach((table, map) -> givenKinds.put(table, new TreeMap<>(map)));
+        for (Map.Entry<ResourceLocation, Set<ResourceLocation>> entry : items.entrySet()) {
+            ResourceLocation table = entry.getKey();
+            for (ResourceLocation source : integrations.sourcesOf(table)) {
+                for (ResourceLocation item : given.computeIfAbsent(source, s -> itemsIn(server, s, new HashSet<>()))) {
+                    if (!integrations.leftOut().contains(item)) {
+                        entry.getValue().add(item);
+                    }
+                }
+                givenKinds.computeIfAbsent(source, s -> kindsIn(server, s)).forEach((item, named) -> {
+                    if (!integrations.leftOut().contains(item)) {
+                        kinds.computeIfAbsent(table, t -> new TreeMap<>()).merge(item, new TreeSet<>(named), (a, b) -> {
+                            Set<String> both = new TreeSet<>(a);
+                            both.addAll(b);
+                            return both;
+                        });
+                    }
+                });
+            }
+        }
     }
 
     /**
@@ -265,8 +390,11 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
         return scan.withRolled(moved);
     }
 
-    /** The index with these items added to what each of its tables can give. */
-    public LootIndex withItems(Map<ResourceLocation, Set<ResourceLocation>> more) {
+    /**
+     * The index with these items, which rolls found, added to what each of its tables can give, and to
+     * what each table Loot Integrations rolls one of them into can give (see {@link #of}).
+     */
+    public LootIndex withItems(Map<ResourceLocation, Set<ResourceLocation>> more, LootIntegrations.Listing integrations) {
         Map<ResourceLocation, Set<ResourceLocation>> items = new TreeMap<>();
         itemsByTable.forEach((table, given) -> items.put(table, new TreeSet<>(given)));
         more.forEach((table, extra) -> {
@@ -275,12 +403,34 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
                 given.addAll(extra);
             }
         });
-        return new LootIndex(tablesByStructure, items, placedByStructure);
+        if (!integrations.map().isEmpty()) {
+            items.forEach((table, given) -> {
+                for (ResourceLocation source : integrations.sourcesOf(table)) {
+                    for (ResourceLocation item : more.getOrDefault(source, Set.of())) {
+                        if (!integrations.leftOut().contains(item)) {
+                            given.add(item);
+                        }
+                    }
+                }
+            });
+        }
+        items.values().forEach(RemovedItems::dropFrom);
+        return new LootIndex(tablesByStructure, items, placedByStructure, kindsByTable);
+    }
+
+    /** The scan so far, with the structures still to generate ({@code left}) among those to try again. */
+    private static StructureScan soFar(Map<ResourceLocation, Set<ResourceLocation>> tables, Map<ResourceLocation, Set<ResourceLocation>> templates,
+                                       Map<ResourceLocation, String> patches, Set<ResourceLocation> retry, Set<ResourceLocation> left,
+                                       Map<ResourceLocation, Set<ResourceLocation>> placed) {
+        Set<ResourceLocation> again = new TreeSet<>(retry);
+        again.addAll(left);
+        return new StructureScan(new TreeMap<>(tables), new TreeMap<>(templates), patches, again, new TreeMap<>(placed));
     }
 
     private static StructureScan scanQuietly(MinecraftServer server, List<ResourceLocation> ids, IntConsumer progress, BooleanSupplier cancelled,
                                              AtomicInteger failed, Map<ResourceLocation, String> patches,
-                                             BiConsumer<ResourceLocation, CaptureResult> firstViews, Consumer<StructureScan> early) {
+                                             BiConsumer<ResourceLocation, CaptureResult> firstViews, Consumer<StructureScan> early,
+                                             Consumer<StructureScan> sofar) {
         Map<ResourceLocation, Set<ResourceLocation>> tables = new TreeMap<>();
         Map<ResourceLocation, Set<ResourceLocation>> templates = new TreeMap<>();
         Map<ResourceLocation, Set<ResourceLocation>> placed = new TreeMap<>();
@@ -288,37 +438,40 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
         Registry<Structure> registry = server.registryAccess().registryOrThrow(Registries.STRUCTURE);
         PoolScan scan = new PoolScan(server);
         int done = 0;
-        // First what's quick to find: every structure's pools are read, and the structures without
-        // pools generated, which is all there is to do for those.
+        // First what's found without generating anything: every structure's pools are read, and what
+        // vanilla's structures without pools name in their code is known. That is most of the loot,
+        // and it goes out at once as the early index.
         Map<ResourceLocation, PoolScan.Reach> pooled = new LinkedHashMap<>();
+        Map<ResourceLocation, PoolScan.Reach> toGenerate = new LinkedHashMap<>();
         for (ResourceLocation id : ids) {
-            Found found = LoadedPieces.during(server, () -> {
-                if (cancelled.getAsBoolean()) {
-                    return null;
-                }
-                PoolScan.Reach reach = pools(registry, scan, id);
-                if (reach == null) {
-                    return generate(server, id, null, cancelled, firstViews);
-                }
-                pooled.put(id, reach);
-                return new Found(new TreeSet<>(reach.tables()), new TreeSet<>(reach.templates()), new TreeSet<>(reach.items()), true, false);
-            });
-            if (found == null) {
+            if (cancelled.getAsBoolean()) {
                 return null;
             }
-            keep(id, found, tables, templates, placed);
-            if (!pooled.containsKey(id)) {
-                if (found.tryAgain()) {
-                    retry.add(id);
-                } else if (!found.generated()) {
-                    failed.incrementAndGet();
+            PoolScan.Reach reach = LoadedPieces.during(server, () -> pools(registry, scan, id));
+            if (reach != null) {
+                pooled.put(id, reach);
+                keep(id, new Found(new TreeSet<>(reach.tables()), new TreeSet<>(reach.templates()), new TreeSet<>(reach.items()), true, false),
+                        tables, templates, placed);
+            } else {
+                KnownLoot.Known known = KnownLoot.of(registry, id);
+                if (known != null) {
+                    keep(id, new Found(new TreeSet<>(known.tables()), new TreeSet<>(), new TreeSet<>(known.placed()), true, false),
+                            tables, templates, placed);
                 }
-                progress.accept(++done);
             }
         }
-        early.accept(new StructureScan(new TreeMap<>(tables), new TreeMap<>(templates), patches, new TreeSet<>(retry), new TreeMap<>(placed)));
-        // Then the slow part: one generation of each structure that has pools, for loot its code sets as it's placed.
-        for (Map.Entry<ResourceLocation, PoolScan.Reach> entry : pooled.entrySet()) {
+        // Then every structure is generated: those without pools, which is all there is to do for
+        // those, then those with pools, once each, for loot their code sets as it's placed.
+        for (ResourceLocation id : ids) {
+            if (!pooled.containsKey(id)) {
+                toGenerate.put(id, null);
+            }
+        }
+        toGenerate.putAll(pooled);
+        early.accept(soFar(tables, templates, patches, retry, toGenerate.keySet(), placed));
+        Set<ResourceLocation> left = new LinkedHashSet<>(toGenerate.keySet());
+        long saved = System.nanoTime();
+        for (Map.Entry<ResourceLocation, PoolScan.Reach> entry : toGenerate.entrySet()) {
             ResourceLocation id = entry.getKey();
             Found found = LoadedPieces.during(server, () -> generate(server, id, entry.getValue(), cancelled, firstViews));
             if (found == null) {
@@ -330,7 +483,12 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
             } else if (!found.generated()) {
                 failed.incrementAndGet();
             }
+            left.remove(id);
             progress.accept(++done);
+            if (!left.isEmpty() && System.nanoTime() - saved >= soFarEveryNanos) {
+                sofar.accept(soFar(tables, templates, patches, retry, left, placed));
+                saved = System.nanoTime();
+            }
         }
         // Those that failed for a temporary reason get one more try. Any that fail that way again
         // are kept to try another time.
@@ -487,6 +645,8 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
                 }
             } catch (RuntimeException | LinkageError | StackOverflowError e) {
                 // A broken structure from some mod is left out instead of ending the whole index.
+                JesLog.warnOnce("loot-index-structure", "Couldn't find all the loot in {}, so some of it isn't listed. Any more structures like it go to the debug log: {}",
+                        id, e.toString());
                 JesLog.debug("Indexing {} failed", id, e);
                 break;
             }
@@ -514,9 +674,11 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
                         out.addAll(itemsIn(server, id, new HashSet<>()));
                     }
                 }
+                RemovedItems.dropFrom(out);
                 return out;
             });
         } catch (RuntimeException | LinkageError e) {
+            JesLog.warnOnce("loot-chest-items", "Couldn't list the items chest loot can give, so recipe viewers won't show them: {}", e.toString());
             JesLog.debug("Couldn't list the items chest loot can give", e);
             return Set.of();
         }
@@ -548,7 +710,206 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
                 walk(server, json, out, seen);
             }
         } catch (RuntimeException e) {
+            JesLog.warnOnce("loot-table-unreadable", "Couldn't read the loot table {}, so its items aren't listed. Any more tables like it go to the debug log: {}",
+                    tableId, e.toString());
             JesLog.debug("Couldn't read loot table {}", tableId, e);
+        }
+        return out;
+    }
+
+    /**
+     * The potions and named enchanted books a table can give ({@link ItemKinds}), by item, read from the
+     * table and the tables it rolls in turn: each potion a set_potion, or its data, gives a potion,
+     * splash or lingering potion or tipped arrow, and each enchantment a book is given by name. Read for
+     * the recipe viewers, which list each potion and book on its own, so a looked-up one finds its
+     * structures. A book with any random enchantment names none, and is left as a plain book: a lookup
+     * of one enchantment would list every such structure, each at about 1% (Finn, 20 November 2026).
+     * What loot modifiers add only shows when a table is rolled, and isn't here.
+     */
+    public static Map<ResourceLocation, Set<String>> kindsIn(MinecraftServer server, ResourceLocation tableId) {
+        Map<ResourceLocation, Set<String>> out = new TreeMap<>();
+        try {
+            Set<ResourceLocation> seen = new HashSet<>();
+            seen.add(tableId);
+            JsonElement json = json(server, tableId);
+            if (json instanceof JsonObject table) {
+                kinds(server, LootFormat.forEditing(table), List.of(), out, seen);
+            }
+        } catch (RuntimeException e) {
+            JesLog.debug("Couldn't read which potions and books loot table {} gives", tableId, e);
+        }
+        return out;
+    }
+
+    /** A table's kinds, with {@code outer} the functions of what rolled it, which run after its own. */
+    private static void kinds(MinecraftServer server, JsonObject table, List<JsonObject> outer, Map<ResourceLocation, Set<String>> out,
+                              Set<ResourceLocation> seen) {
+        List<JsonObject> tableFunctions = withFunctions(outer, table);
+        for (JsonElement pool : list(table.get("pools"))) {
+            if (pool instanceof JsonObject p) {
+                List<JsonObject> functions = withFunctions(tableFunctions, p);
+                for (JsonElement entry : list(p.get("entries"))) {
+                    entryKinds(server, entry, functions, out, seen);
+                }
+            }
+        }
+    }
+
+    private static void entryKinds(MinecraftServer server, JsonElement json, List<JsonObject> outer, Map<ResourceLocation, Set<String>> out,
+                                   Set<ResourceLocation> seen) {
+        if (!(json instanceof JsonObject entry)) {
+            return;
+        }
+        ResourceLocation type = idAt(entry, "type");
+        String kind = type == null ? "" : type.getPath();
+        List<JsonObject> functions = withFunctions(outer, entry);
+        switch (kind) {
+            case "item" -> {
+                ResourceLocation name = idAt(entry, "name");
+                if (name != null) {
+                    itemKinds(server, name, functions, out);
+                }
+            }
+            case "loot_table" -> {
+                // A table within a table is its id, under value from 1.20.5 and name before, or the table itself.
+                if (entry.get("value") instanceof JsonObject inline) {
+                    kinds(server, inline, functions, out, seen);
+                    return;
+                }
+                ResourceLocation name = entry.has("value") ? idAt(entry, "value") : idAt(entry, "name");
+                if (name != null && seen.add(name) && json(server, name) instanceof JsonObject nested) {
+                    kinds(server, LootFormat.forEditing(nested), functions, out, seen);
+                }
+            }
+            case "alternatives", "group", "sequence" -> list(entry.get("children")).forEach(child -> entryKinds(server, child, functions, out, seen));
+            default -> {
+            }
+        }
+    }
+
+    /** The potions or named books an item entry gives, through the functions that run on it. */
+    private static void itemKinds(MinecraftServer server, ResourceLocation name, List<JsonObject> functions, Map<ResourceLocation, Set<String>> out) {
+        Item item = Regs.value(BuiltInRegistries.ITEM, name);
+        boolean potion = ItemKinds.carriesPotion(item);
+        boolean book = item == Items.BOOK || item == Items.ENCHANTED_BOOK;
+        if (!potion && !book) {
+            return;
+        }
+        Set<String> kinds = new TreeSet<>();
+        for (JsonObject function : functions) {
+            ResourceLocation kind = idAt(function, "function");
+            if (kind == null || !kind.getNamespace().equals("minecraft")) {
+                continue;
+            }
+            switch (kind.getPath()) {
+                case "set_potion" -> {
+                    ResourceLocation id = idAt(function, "id");
+                    if (potion && id != null) {
+                        kinds.add(ItemKinds.POTION + id);
+                    }
+                }
+                //? if >=1.21 {
+                /*case "set_components" -> {
+                    // A potion given as data: its contents are the potion's id, or have it under potion.
+                    if (potion && function.get("components") instanceof JsonObject components) {
+                        JsonElement contents = components.get("minecraft:potion_contents");
+                        ResourceLocation id = contents == null ? null : contents.isJsonPrimitive() ? ResourceLocation.tryParse(contents.getAsString())
+                                : contents instanceof JsonObject object ? idAt(object, "potion") : null;
+                        if (id != null) {
+                            kinds.add(ItemKinds.POTION + id);
+                        }
+                    }
+                }
+                *///?} else {
+                case "set_nbt" -> {
+                    // A potion given as NBT: its Potion tag.
+                    if (potion && function.has("tag") && function.get("tag").isJsonPrimitive()) {
+                        try {
+                            CompoundTag tag = TagParser.parseTag(function.get("tag").getAsString());
+                            ResourceLocation id = tag.contains("Potion") ? ResourceLocation.tryParse(tag.getString("Potion")) : null;
+                            if (id != null) {
+                                kinds.add(ItemKinds.POTION + id);
+                            }
+                        } catch (CommandSyntaxException e) {
+                            JesLog.debug("Couldn't read the NBT a loot table gives a potion", e);
+                        }
+                    }
+                }
+                //?}
+                case "enchant_randomly", "set_enchantments" -> {
+                    if (book) {
+                        named(function).forEach(id -> kinds.add(ItemKinds.ENCHANTMENT + id));
+                    }
+                }
+                default -> {
+                }
+            }
+        }
+        if (!kinds.isEmpty()) {
+            // A book given an enchantment comes out an enchanted book.
+            out.computeIfAbsent(book ? BuiltInRegistries.ITEM.getKey(Items.ENCHANTED_BOOK) : name, id -> new TreeSet<>()).addAll(kinds);
+        }
+    }
+
+    /** The most enchantments a random one is picked from for its book to count as named, like trial chambers' Breach or Density. */
+    private static final int MOST_NAMED = 8;
+
+    /**
+     * The enchantments set_enchantments or enchant_randomly names: set_enchantments' own, and the ones
+     * enchant_randomly picks from when it lists a few by id. None when it picks from a tag or from
+     * every enchantment.
+     */
+    private static Set<ResourceLocation> named(JsonObject function) {
+        Set<ResourceLocation> out = new TreeSet<>();
+        if (function.get("enchantments") instanceof JsonObject given) {
+            // set_enchantments: each enchantment with its level.
+            given.keySet().forEach(id -> {
+                ResourceLocation parsed = ResourceLocation.tryParse(id);
+                if (parsed != null) {
+                    out.add(parsed);
+                }
+            });
+            return out;
+        }
+        // enchant_randomly: its options from 1.21, a list of enchantments before.
+        JsonElement options = function.has("options") ? function.get("options") : function.get("enchantments");
+        List<JsonElement> listed = list(options);
+        if (listed.isEmpty() || listed.size() > MOST_NAMED) {
+            return out;
+        }
+        for (JsonElement option : listed) {
+            String id = option.isJsonPrimitive() ? option.getAsString() : "#";
+            ResourceLocation parsed = id.startsWith("#") ? null : ResourceLocation.tryParse(id);
+            if (parsed == null) {
+                return Set.of();
+            }
+            out.add(parsed);
+        }
+        return out;
+    }
+
+    /** The holder's own functions followed by {@code outer}, as its own run first. */
+    private static List<JsonObject> withFunctions(List<JsonObject> outer, JsonObject holder) {
+        List<JsonObject> out = new ArrayList<>();
+        for (JsonElement function : list(holder.get("functions"))) {
+            if (function instanceof JsonObject f) {
+                out.add(f);
+            }
+        }
+        out.addAll(outer);
+        return out;
+    }
+
+    /** One element as a list of it, a list as itself, nothing as none. */
+    private static List<JsonElement> list(JsonElement json) {
+        if (json == null) {
+            return List.of();
+        }
+        List<JsonElement> out = new ArrayList<>();
+        if (json instanceof JsonArray array) {
+            array.forEach(out::add);
+        } else {
+            out.add(json);
         }
         return out;
     }
@@ -615,7 +976,7 @@ public record LootIndex(Map<ResourceLocation, Set<ResourceLocation>> tablesByStr
     }
 
     /** The loaded table written out as JSON, or null if there's no such table. */
-    private static JsonElement json(MinecraftServer server, ResourceLocation tableId) {
+    static JsonElement json(MinecraftServer server, ResourceLocation tableId) {
         LootTable table = LootRolls.table(server, tableId);
         if (table == LootTable.EMPTY) {
             return null;

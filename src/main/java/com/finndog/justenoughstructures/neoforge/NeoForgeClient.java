@@ -1,7 +1,9 @@
 package com.finndog.justenoughstructures.neoforge;
 
+import com.finndog.justenoughstructures.JesLog;
 import com.finndog.justenoughstructures.client.ClientPackets;
 import com.finndog.justenoughstructures.client.ClientRequests;
+import com.finndog.justenoughstructures.client.ConfigScreens;
 import com.finndog.justenoughstructures.client.JesClient;
 //? if cloth_config {
 import com.finndog.justenoughstructures.compat.cloth.JesConfigScreen;
@@ -14,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.resources.ResourceLocation;
@@ -25,6 +28,7 @@ import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforgespi.language.IModFileInfo;
 //? if >=26.1 {
 /*import net.neoforged.neoforge.client.network.ClientPacketDistributor;
 *///?} else {
@@ -88,7 +92,7 @@ final class NeoForgeClient {
         modBus.addListener((RegisterKeyMappingsEvent event) -> event.register(JesClient.OPEN));
         //?}
         NeoForge.EVENT_BUS.addListener((ClientTickEvent.Post event) -> JesClient.tick(Minecraft.getInstance()));
-        NeoForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggingOut event) -> ClientRequests.reset());
+        NeoForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggingOut event) -> ClientRequests.disconnected());
         // The loot index is asked for as the server is joined, before the recipes and tags that start EMI's load are handled.
         NeoForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggingIn event) -> ClientRequests.askIfWanted());
 
@@ -97,11 +101,48 @@ final class NeoForgeClient {
             NeoForgeExplorersCompass.register();
         }
         //?}
+        // Other mods' settings screens, the ones the Mods list's Config button opens.
+        ConfigScreens.set(new ConfigScreens() {
+            @Override
+            public boolean has(String modId) {
+                return ModList.get().getModContainerById(modId).flatMap(mod -> IConfigScreenFactory.getForMod(mod.getModInfo())).isPresent();
+            }
+
+            @Override
+            public Screen open(String modId, Screen parent) {
+                ModContainer mod = ModList.get().getModContainerById(modId).orElse(null);
+                return mod == null ? null
+                        : IConfigScreenFactory.getForMod(mod.getModInfo()).map(factory -> factory.createScreen(mod, parent)).orElse(null);
+            }
+
+            @Override
+            public String modWithFile(String path) {
+                for (IModFileInfo file : ModList.get().getModFiles()) {
+                    try {
+                        if (!file.getMods().isEmpty() && holds(file, path)) {
+                            return file.getMods().get(0).getModId();
+                        }
+                    } catch (Throwable t) {
+                        JesLog.debug("Couldn't look for {} in one of the mod files", path, t);
+                    }
+                }
+                return null;
+            }
+        });
         //? if cloth_config {
         // NeoForge's Mods list gets a Config button for the settings screen, which Cloth Config draws.
         if (ModList.get().isLoaded("cloth_config")) {
             container.registerExtensionPoint(IConfigScreenFactory.class, (IConfigScreenFactory) (mod, parent) -> JesConfigScreen.create(parent));
         }
+        //?}
+    }
+
+    /** Whether a mod file holds a file. From 26.1 a mod file's contents are read through FML's own JarContents. */
+    private static boolean holds(IModFileInfo file, String path) {
+        //? if >=26.1 {
+        /*return file.getFile().getContents().containsFile(path);
+        *///?} else {
+        return java.nio.file.Files.exists(file.getFile().findResource(path));
         //?}
     }
 }

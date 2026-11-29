@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +34,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.resources.ResourceLocation;
@@ -115,6 +117,8 @@ public final class IndexStoreTests {
                 held.add(await(allDone, 240));
             }
         }));
+        // One early index and the finished one: what the build has so far isn't sent again as it goes on.
+        long keptEvery = LootIndex.keepSoFarEvery(Long.MAX_VALUE);
         // As on a server that has only just started, with nothing saved to read: the build under way, if any, is dropped.
         LootIndexStore.stop();
         JesServer.onRequestIndex(player);
@@ -136,6 +140,7 @@ public final class IndexStoreTests {
                 seen.add(List.copyOf(sent.subList(had, sent.size())));
                 JesNetwork.setServerSender(before);
                 LootIndexStore.watchProgress(null);
+                LootIndex.keepSoFarEvery(keptEvery);
                 // Otherwise the mock player would be sent every index after this test, which NeoForge refuses to do.
                 JesServer.left(player);
                 // Back to how a started server has it: what is saved is looked for, and built if it isn't there.
@@ -172,11 +177,34 @@ public final class IndexStoreTests {
             helper.assertTrue(!between.isEmpty() && between.stream().allMatch(s -> s.total() > 0 && s.done() < s.total()),
                     "between the two indexes the player was told " + between.stream().map(s -> s.done() + "/" + s.total()).toList());
             helper.assertTrue(!early.tablesByStructure().isEmpty(), "the early index is empty");
+            // It comes before anything is generated, with what pools hold, like the ancient city's
+            // chests, and what's known of vanilla's structures without pools, like buried treasure.
+            ResourceLocation ancientCity = Ids.parse("ancient_city");
+            ResourceLocation buriedTreasure = Ids.parse("buried_treasure");
+            helper.assertTrue(early.tablesByStructure().containsKey(ancientCity), "the early index lacks the ancient city's chests, which its pools hold");
+            helper.assertTrue(early.tablesByStructure().getOrDefault(buriedTreasure, Set.of()).equals(finished.tablesByStructure().get(buriedTreasure)),
+                    "buried treasure has " + early.tablesByStructure().get(buriedTreasure) + " in the early index and "
+                            + finished.tablesByStructure().get(buriedTreasure) + " in the finished one");
             for (Map.Entry<ResourceLocation, Set<ResourceLocation>> entry : early.tablesByStructure().entrySet()) {
                 helper.assertTrue(finished.tablesByStructure().getOrDefault(entry.getKey(), Set.of()).containsAll(entry.getValue()),
                         entry.getKey() + " had loot in the early index that the finished one doesn't");
             }
             helper.assertTrue(finished.tablesByStructure().size() >= early.tablesByStructure().size(), "the finished index has fewer structures than the early one");
+            //? if forge || neoforge {
+            /*// What a loot modifier names is listed as its table is read, before any table is rolled: the test
+            // mod's add-table modifier on its "modified" chest names its rare loot table, so what that gives is
+            // listed for the chest. No structure uses that chest, so it's read here as the index reads a table.
+            // (The ice box's nether star comes from a modifier that checks its table in code, which only rolls
+            // show.) Fabric reads Porting Lib's modifiers the same way, but its game tests have none to load.
+            ResourceLocation modified = Ids.parse("justenoughstructures_gametest:chests/modified");
+            Set<ResourceLocation> rare = LootIndex.itemsIn(server, Ids.parse("justenoughstructures_gametest:chests/rare_loot"), new HashSet<>());
+            helper.assertTrue(!rare.isEmpty() && !LootIndex.itemsIn(server, modified, new HashSet<>()).containsAll(rare),
+                    "the test mod's rare loot table gives nothing the modified chest doesn't already, so this shows nothing");
+            Set<ResourceLocation> read = LootIndex.of(server, new StructureScan(Map.of(Ids.parse("justenoughstructures_gametest:reader"), Set.of(modified)),
+                    Map.of(), Map.of())).itemsByTable().getOrDefault(modified, Set.of());
+            helper.assertTrue(read.containsAll(rare), "read before any rolls, the modified chest gives " + read
+                    + ", without what the rare loot table its loot modifier names gives, " + rare);
+            *///?}
             // What structures place themselves comes too, like the elytra in an End city ship's item frame.
             for (Map.Entry<ResourceLocation, Set<ResourceLocation>> entry : early.placedByStructure().entrySet()) {
                 helper.assertTrue(finished.placedByStructure().getOrDefault(entry.getKey(), Set.of()).containsAll(entry.getValue()),
@@ -187,6 +215,92 @@ public final class IndexStoreTests {
             List<Sent> again = seen.get(1);
             helper.assertTrue(again.size() == 1 && finished.equals(again.get(0).index()) && Boolean.FALSE.equals(again.get(0).early()),
                     "asking after the build was answered with " + again.size() + " messages, " + again);
+        });
+    }
+
+    /**
+     * A server with nothing saved builds its index as soon as it has started, singleplayer ones too,
+     * without waiting for anyone to ask: recipe viewers load as the world is joined, and the further
+     * on the build is by then, the more of it they can show. Only Forge's and NeoForge's game tests
+     * show the change: Fabric API makes its game test server say it's a dedicated one, which always
+     * built at once.
+     */
+    public static void indexIsBuiltWithoutBeingAsked(GameTestHelper helper) {
+        MinecraftServer server = helper.getLevel().getServer();
+        AtomicInteger done = new AtomicInteger();
+        LootIndexStore.stop();
+        // A build an earlier test left going stops after the structure it's on, which would count here,
+        // and can still keep what it did on disk, which a start would go on with.
+        CompletableFuture<Void> idle = LootIndexStore.workSoFarDone();
+        boolean[] started = new boolean[1];
+        Pace pace = new Pace(server);
+        helper.succeedWhen(() -> {
+            if (!started[0]) {
+                pace.keep();
+                helper.assertTrue(idle.isDone(), "the loot index's thread is still busy with the last build");
+                started[0] = true;
+                forgetSaved(JustEnoughStructures.cacheDir().resolve("loot-index"), LootIndexStore.fingerprintOf(server));
+                LootIndexStore.watchProgress(done::set);
+                // What the server starting does with the index (JesServer's reload). Nobody asks for it.
+                LootIndexStore.refresh(server);
+            }
+            if (done.get() == 0) {
+                pace.keep();
+            }
+            helper.assertTrue(done.get() > 0, "with nothing saved and nobody asking, the server hasn't started building its index");
+            LootIndexStore.watchProgress(null);
+            JustEnoughStructures.LOGGER.info("In the test of building without being asked: {} structures done before the test ended", done.get());
+        });
+    }
+
+    /**
+     * While the rest of a build goes on, the player is sent what it has found so far each time the
+     * build keeps it, as an early index: here after every structure, not once a minute, so a short
+     * build shows it. Each holds all the one before did, and the finished index holds everything.
+     */
+    public static void indexFillsInAsItsBuilt(GameTestHelper helper) {
+        MinecraftServer server = helper.getLevel().getServer();
+        ServerPlayer player = TestPlayers.mock(helper);
+        List<Sent> sent = new CopyOnWriteArrayList<>();
+        JesNetwork.ServerSender before = JesNetwork.serverSender();
+        JesNetwork.setServerSender(recorder(player, server.registryAccess(), before, sent, progress -> {
+        }));
+        long keptEvery = LootIndex.keepSoFarEvery(0);
+        forgetSaved(JustEnoughStructures.cacheDir().resolve("loot-index"), LootIndexStore.fingerprintOf(server));
+        LootIndexStore.stop();
+        JesServer.onRequestIndex(player);
+        boolean[] done = new boolean[1];
+        Pace pace = new Pace(server);
+        helper.succeedWhen(() -> {
+            LootIndex finished = finished(sent, 0);
+            if (finished == null) {
+                pace.keep();
+            }
+            helper.assertTrue(finished != null, "the index isn't finished yet");
+            if (!done[0]) {
+                done[0] = true;
+                LootIndex.keepSoFarEvery(keptEvery);
+                JesNetwork.setServerSender(before);
+                // Otherwise the mock player would be sent every index after this test, which NeoForge refuses to do.
+                JesServer.left(player);
+            }
+            List<LootIndex> early = sent.stream().filter(s -> s.index() != null && Boolean.TRUE.equals(s.early())).map(Sent::index).toList();
+            helper.assertTrue(early.size() >= 3, "the player was sent " + early.size() + " early indexes as the build went on, not one each time it kept what it had");
+            List<LootIndex> all = new ArrayList<>(early);
+            all.add(finished);
+            for (int i = 1; i < all.size(); i++) {
+                LootIndex was = all.get(i - 1);
+                LootIndex now = all.get(i);
+                for (Map.Entry<ResourceLocation, Set<ResourceLocation>> entry : was.tablesByStructure().entrySet()) {
+                    helper.assertTrue(now.tablesByStructure().getOrDefault(entry.getKey(), Set.of()).containsAll(entry.getValue()),
+                            entry.getKey() + " had loot in index " + (i - 1) + " that index " + i + " doesn't");
+                }
+                for (Map.Entry<ResourceLocation, Set<ResourceLocation>> entry : was.placedByStructure().entrySet()) {
+                    helper.assertTrue(now.placedByStructure().getOrDefault(entry.getKey(), Set.of()).containsAll(entry.getValue()),
+                            entry.getKey() + " placed items in index " + (i - 1) + " that index " + i + " doesn't");
+                }
+            }
+            JustEnoughStructures.LOGGER.info("In the test of an index filling in: {} early indexes, then the finished one", early.size());
         });
     }
 
@@ -246,8 +360,9 @@ public final class IndexStoreTests {
      * Once a build fails, nothing more is built until the next /reload. A player waiting for the
      * index, or for the rest of an early one, is told it failed: when it fails, and again whenever
      * they ask. Otherwise the browser would show a stuck percentage. Progress still comes first, so
-     * older clients can read it. The build is made to fail twice: at its second structure, with no
-     * index yet, and once the player has the early one, with the rest still to come.
+     * older clients can read it. The build is made to fail twice, each time once the player has the
+     * early index, which comes before anything is generated, with the rest still to come: at its
+     * second structure, and at its first.
      */
     public static void aFailedBuildSaysSo(GameTestHelper helper) {
         MinecraftServer server = helper.getLevel().getServer();
@@ -347,9 +462,10 @@ public final class IndexStoreTests {
                 List<Sent> progress = askedAfter.get(i).stream().filter(s -> s.index() == null).toList();
                 helper.assertTrue(!progress.isEmpty() && progress.stream().allMatch(s -> s.failed() && s.total() > 0 && s.done() < s.total()), told);
             }
-            // Asked after the early index, the player is still sent that, as it's all there is; with none, nothing.
-            helper.assertTrue(askedAfter.get(0).stream().noneMatch(s -> s.index() != null), told);
-            helper.assertTrue(!askedAfter.get(1).isEmpty() && Boolean.TRUE.equals(askedAfter.get(1).get(0).early()), told);
+            // Asked after the early index, the player is still sent that, as it's all there is.
+            for (int i = 0; i < 2; i++) {
+                helper.assertTrue(!askedAfter.get(i).isEmpty() && Boolean.TRUE.equals(askedAfter.get(i).get(0).early()), told);
+            }
         });
     }
 
@@ -443,6 +559,234 @@ public final class IndexStoreTests {
     }
 
     /**
+     * A build cut short, here by a /reload once its early index is out and a few structures are
+     * generated, keeps what it had done: the next start finds it, sends it as an early index, and
+     * generates only the structures still to do, not every one again. The index it finishes lists what
+     * a build from nothing does, which is made first to compare with. The build keeps what it has done
+     * after every structure here, not once a minute, so the cut always finds some of it kept.
+     */
+    public static void aCutShortBuildIsKept(GameTestHelper helper) {
+        MinecraftServer server = helper.getLevel().getServer();
+        ServerPlayer player = TestPlayers.mock(helper);
+        List<Sent> sent = new CopyOnWriteArrayList<>();
+        JesNetwork.ServerSender before = JesNetwork.serverSender();
+        JesNetwork.setServerSender(recorder(player, server.registryAccess(), before, sent, progress -> {
+        }));
+        Path folder = JustEnoughStructures.cacheDir().resolve("loot-index");
+        String fingerprint = LootIndexStore.fingerprintOf(server);
+        int structures = server.registryAccess().registryOrThrow(Registries.STRUCTURE).size();
+        // 0: a build from nothing. 1: waiting for what it saves after sending its index. 2: built again
+        // from nothing, to be cut short once its early index is out. 3: the start after the cut.
+        AtomicInteger stage = new AtomicInteger();
+        AtomicInteger generatedAfterCut = new AtomicInteger();
+        AtomicInteger generatedBeforeCut = new AtomicInteger();
+        LootIndexStore.watchProgress(d -> {
+            if (stage.get() == 2) {
+                generatedBeforeCut.set(d);
+            } else if (stage.get() == 3) {
+                generatedAfterCut.incrementAndGet();
+            }
+        });
+        long keptEvery = LootIndex.keepSoFarEvery(0);
+        int[] from = new int[1];
+        LootIndex[] fromNothing = new LootIndex[1];
+        CompletableFuture<?>[] savedAll = new CompletableFuture<?>[1];
+        boolean[] logged = new boolean[1];
+        forgetSaved(folder, fingerprint);
+        LootIndexStore.stop();
+        LootIndexStore.refresh(server);
+        JesServer.onRequestIndex(player);
+        Pace pace = new Pace(server);
+        helper.succeedWhen(() -> {
+            if (stage.get() == 0) {
+                LootIndex built = finished(sent, 0);
+                if (built == null) {
+                    pace.keep();
+                }
+                helper.assertTrue(built != null, "the build from nothing isn't finished yet");
+                fromNothing[0] = built;
+                // Its scan is saved again with the rolls after the index is sent. Deleted before that,
+                // it would be there again for the next build to find.
+                LootIndexStore.stop();
+                savedAll[0] = LootIndexStore.workSoFarDone();
+                stage.set(1);
+            }
+            if (stage.get() == 1) {
+                boolean saved = savedAll[0].isDone();
+                if (!saved) {
+                    pace.keep();
+                }
+                helper.assertTrue(saved, "the build from nothing is still saving what it found");
+                forgetSaved(folder, fingerprint);
+                from[0] = sent.size();
+                stage.set(2);
+                LootIndexStore.refresh(server);
+                JesServer.onRequestIndex(player);
+            }
+            if (stage.get() == 2) {
+                boolean early = sent.subList(from[0], sent.size()).stream().anyMatch(s -> s.index() != null && Boolean.TRUE.equals(s.early()));
+                if (!early) {
+                    pace.keep();
+                }
+                helper.assertTrue(early || finished(sent, from[0]) == null,
+                        "the second build sent a finished index and no early one, so it found an index saved after the first was deleted");
+                helper.assertTrue(early, "the second build hasn't sent its early index yet");
+                if (generatedBeforeCut.get() < 3) {
+                    pace.keep();
+                }
+                helper.assertTrue(generatedBeforeCut.get() >= 3, "the second build has generated " + generatedBeforeCut.get() + " structures so far, not 3");
+                from[0] = sent.size();
+                stage.set(3);
+                // As a /reload does: the build under way stops, and what's saved is looked for.
+                LootIndexStore.refresh(server);
+            }
+            LootIndex resumed = finished(sent, from[0]);
+            if (resumed == null) {
+                pace.keep();
+            }
+            helper.assertTrue(resumed != null, "the start after the cut hasn't finished its index yet");
+            boolean earlyAgain = sent.subList(from[0], sent.size()).stream().anyMatch(s -> s.index() != null && Boolean.TRUE.equals(s.early()));
+            if (!logged[0]) {
+                logged[0] = true;
+                JesNetwork.setServerSender(before);
+                LootIndexStore.watchProgress(null);
+                LootIndex.keepSoFarEvery(keptEvery);
+                // Otherwise the mock player would be sent every index after this test, which NeoForge refuses to do.
+                JesServer.left(player);
+                // The game's summary of a failed test leaves out the reason on some versions.
+                JustEnoughStructures.LOGGER.info("In the test of a cut-short build: after the cut {} of {} structures were generated, {} early index was sent first, "
+                                + "and the finished index {} the one built from nothing", generatedAfterCut.get(), structures, earlyAgain ? "an" : "no",
+                        resumed.equals(fromNothing[0]) ? "matches" : "differs from");
+            }
+            helper.assertTrue(generatedAfterCut.get() < structures, "after the cut " + generatedAfterCut.get() + " of " + structures + " structures were generated");
+            helper.assertTrue(earlyAgain, "the start after the cut sent no early index of what was kept");
+            helper.assertTrue(resumed.tablesByStructure().equals(fromNothing[0].tablesByStructure()),
+                    "after the cut the index has the loot tables of " + resumed.tablesByStructure().size() + " structures, not the same as the "
+                            + fromNothing[0].tablesByStructure().size() + " a build from nothing has");
+            helper.assertTrue(resumed.itemsByTable().equals(fromNothing[0].itemsByTable()), "after the cut the index lists other items than a build from nothing");
+            helper.assertTrue(resumed.placedByStructure().equals(fromNothing[0].placedByStructure()),
+                    "after the cut the index lists other items structures place than a build from nothing");
+        });
+    }
+
+    /**
+     * A start that goes on with a build cut short makes the fingerprint known before it generates what's
+     * left, not once it's done, which can be minutes later: until then saved list pictures aren't loaded
+     * or saved, and saved first views aren't used. A build from nothing is cut by a /reload at its third
+     * structure, and the start after it is held at its first, as a big structure holds it, until the
+     * fingerprint is known and the folder of saved first views is in use, or 20 s go by. Whatever happens
+     * both builds are let go and the watcher taken off, so no later build waits on it.
+     */
+    public static void fingerprintIsKnownWhileACutShortBuildGoesOn(GameTestHelper helper) {
+        MinecraftServer server = helper.getLevel().getServer();
+        Path folder = JustEnoughStructures.cacheDir().resolve("loot-index");
+        String fingerprint = LootIndexStore.fingerprintOf(server);
+        // 0: the build from nothing, held at its third structure. 1: the start after the cut, held at its first.
+        AtomicInteger stage = new AtomicInteger();
+        CountDownLatch cutHeld = new CountDownLatch(1);
+        CountDownLatch cutGo = new CountDownLatch(1);
+        CountDownLatch goingOnHeld = new CountDownLatch(1);
+        CountDownLatch goingOnGo = new CountDownLatch(1);
+        AtomicBoolean over = new AtomicBoolean();
+        // Well inside the test's time out, so the test always ends here and lets the builds go.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(80);
+        long[] heldSince = {0};
+        String[] failed = {null};
+        long keptEvery = LootIndex.keepSoFarEvery(0);
+        LootIndexStore.watchProgress(d -> {
+            // On the index's thread, after a structure is done.
+            if (over.get()) {
+                return;
+            }
+            CountDownLatch go;
+            if (stage.get() == 0 && d >= 3) {
+                cutHeld.countDown();
+                go = cutGo;
+            } else if (stage.get() == 1) {
+                goingOnHeld.countDown();
+                go = goingOnGo;
+            } else {
+                return;
+            }
+            try {
+                go.await(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        Runnable letGo = () -> {
+            over.set(true);
+            cutGo.countDown();
+            goingOnGo.countDown();
+            LootIndexStore.watchProgress(null);
+            LootIndex.keepSoFarEvery(keptEvery);
+        };
+        forgetSaved(folder, fingerprint);
+        LootIndexStore.stop();
+        LootIndexStore.refresh(server);
+        Pace pace = new Pace(server);
+        helper.succeedWhen(() -> {
+            if (failed[0] != null) {
+                helper.assertTrue(false, failed[0]);
+            }
+            if (System.nanoTime() > deadline) {
+                letGo.run();
+                failed[0] = stage.get() == 0 ? "the build from nothing never reached its third structure"
+                        : "the start after the cut never reached its first structure";
+                helper.assertTrue(false, failed[0]);
+            }
+            if (stage.get() == 0) {
+                if (cutHeld.getCount() != 0) {
+                    pace.keep();
+                }
+                helper.assertTrue(cutHeld.getCount() == 0, "the build from nothing hasn't reached its third structure yet");
+                helper.assertTrue(Files.exists(folder.resolve(fingerprint + ".partial")), "the build from nothing kept nothing of what it had done");
+                stage.set(1);
+                // A /reload: the build under way stops at its next structure, and what it kept is gone on with.
+                JesServer.reload(server);
+                cutGo.countDown();
+            }
+            if (goingOnHeld.getCount() != 0) {
+                pace.keep();
+            }
+            helper.assertTrue(goingOnHeld.getCount() == 0, "the start after the cut hasn't reached its first structure yet");
+            if (heldSince[0] == 0) {
+                heldSince[0] = System.nanoTime();
+            }
+            long waited = (System.nanoTime() - heldSince[0]) / 1_000_000L;
+            String known = LootIndexStore.knownFingerprint();
+            boolean saving = com.finndog.justenoughstructures.server.SavedPreviews.current() != null;
+            boolean right = fingerprint.equals(known) && saving;
+            if (!right && waited < 20_000) {
+                pace.keep();
+                helper.assertTrue(false, "the fingerprint isn't known yet, " + waited + " ms into going on with the build");
+            }
+            letGo.run();
+            if (!right) {
+                failed[0] = "going on with a build cut short, after " + waited + " ms the fingerprint known was " + known + ", not " + fingerprint
+                        + ", and the folder of saved first views was " + (saving ? "in use" : "not in use");
+                helper.assertTrue(false, failed[0]);
+            }
+            JustEnoughStructures.LOGGER.info("In the test of the fingerprint while a cut-short build goes on: known {} ms into going on", waited);
+        });
+    }
+
+    /** The first finished index among what was sent from {@code from} on, or null. */
+    private static LootIndex finished(List<Sent> sent, int from) {
+        return sent.subList(from, sent.size()).stream().filter(s -> s.index() != null && Boolean.FALSE.equals(s.early())).map(Sent::index).findFirst().orElse(null);
+    }
+
+    /** Deletes the index saved under this fingerprint, and what a build cut short kept, so the next start builds from nothing. */
+    private static void forgetSaved(Path folder, String fingerprint) {
+        try {
+            Files.deleteIfExists(folder.resolve(fingerprint + ".bin"));
+            Files.deleteIfExists(folder.resolve(fingerprint + ".partial"));
+        } catch (IOException e) {
+            throw new AssertionError("couldn't delete the saved index", e);
+        }
+    }
+
+    /**
      * Whether an index is early is one byte after the index itself, where older clients stop reading,
      * so the versions still work together. An older server sends nothing there, which reads as not
      * early.
@@ -520,7 +864,7 @@ public final class IndexStoreTests {
      * where a real server waits. In the tick it would count as the tick's own time, and the index's
      * rolls, which only get what a tick leaves over ({@link SpareTime}), would be left almost nothing.
      */
-    private static final class Pace {
+    static final class Pace {
         private final MinecraftServer server;
         // Server thread only: when the last wait ended, and whether the next one is queued.
         private long last = System.nanoTime();

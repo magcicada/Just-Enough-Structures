@@ -40,6 +40,12 @@ public final class ClientState {
     public static boolean rarestFirst;
     /** Hides Pack tools for players who can use it but don't want to see it: no button, no popup icons, no marks on edited tables. */
     public static boolean hidePackTools;
+    /**
+     * Command only: JES adds nothing to the game until /jes open. No K key, no recipe viewer tabs, no
+     * links in other mods' screens and no loot index asked for on joining. Pack tools changes still
+     * apply. Set through {@code ChestLootTabs.setCommandOnly}, so the viewers update at once.
+     */
+    public static volatile boolean commandOnly;
     /** Which chest loot tabs the recipe viewers show when another mod has one too. Set through {@code ChestLootTabs.choose}. */
     public static volatile ChestLoot chestLoot = ChestLoot.BOTH;
     /** Structure ids the player starred, shown at the top of the list in every world that has them. */
@@ -103,6 +109,12 @@ public final class ClientState {
         }
     }
 
+    /** Whether the player set JES to Command only. Reads the saved state first. Safe from any thread. */
+    public static boolean isCommandOnly() {
+        load();
+        return commandOnly;
+    }
+
     public static void save() {
         write(file());
     }
@@ -125,6 +137,7 @@ public final class ClientState {
             details = flag(json, "details", details);
             rarestFirst = flag(json, "rarest_first", rarestFirst);
             hidePackTools = flag(json, "hide_pack_tools", hidePackTools);
+            commandOnly = flag(json, "command_only", commandOnly);
             if (json != null && json.has("chest_loot_in_viewers") && json.get("chest_loot_in_viewers").isJsonPrimitive()) {
                 ChestLoot saved = ChestLoot.of(json.get("chest_loot_in_viewers").getAsString());
                 chestLoot = saved != null ? saved : chestLoot;
@@ -138,6 +151,7 @@ public final class ClientState {
                 }
             }
         } catch (IOException | JsonParseException | IllegalStateException e) {
+            JesLog.warnOnce("settings-unreadable", "Couldn't read the browser's settings in {}, so they're as they were: {}", file, e.toString());
             JesLog.debug("Couldn't read {}, keeping the defaults", file, e);
         }
     }
@@ -155,6 +169,7 @@ public final class ClientState {
         json.addProperty("details", details);
         json.addProperty("rarest_first", rarestFirst);
         json.addProperty("hide_pack_tools", hidePackTools);
+        json.addProperty("command_only", commandOnly);
         json.addProperty("chest_loot_in_viewers", chestLoot.key());
         JsonArray starred = new JsonArray();
         favourites.forEach(starred::add);
@@ -163,6 +178,7 @@ public final class ClientState {
             Files.createDirectories(file.getParent());
             SafeFiles.write(file, GSON.toJson(json));
         } catch (IOException e) {
+            JesLog.warnOnce("settings-unsaved", "Couldn't save the browser's settings to {}: {}", file, e.toString());
             JesLog.debug("Couldn't save {}", file, e);
         }
     }
@@ -230,6 +246,7 @@ public final class ClientState {
                 }
             }
         } catch (IOException | JsonParseException | IllegalStateException e) {
+            JesLog.warnOnce("notes-unreadable", "Couldn't read the notes written in the browser in {}: {}", file, e.toString());
             JesLog.debug("Couldn't read {}, keeping the notes as they were", file, e);
         }
     }

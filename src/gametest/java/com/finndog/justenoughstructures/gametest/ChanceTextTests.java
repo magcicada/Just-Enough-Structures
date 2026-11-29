@@ -5,6 +5,7 @@ import com.finndog.justenoughstructures.JustEnoughStructures;
 import com.finndog.justenoughstructures.client.FoundIn;
 import com.finndog.justenoughstructures.client.screen.OddsList;
 import com.finndog.justenoughstructures.loot.LootFormat;
+import com.finndog.justenoughstructures.loot.LootMath;
 import com.finndog.justenoughstructures.loot.LootOdds;
 import com.finndog.justenoughstructures.loot.LootRolls;
 import com.finndog.justenoughstructures.overrides.LootOverrides;
@@ -17,10 +18,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 import java.util.TreeMap;
+import java.util.stream.Stream;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
@@ -28,6 +31,8 @@ import net.minecraft.world.level.block.Blocks;
 /** How loot chances read. */
 public final class ChanceTextTests {
     private static final ResourceLocation TABLE = Ids.parse("justenoughstructures_gametest:kills_only");
+    /** The test mod's table with a diamond in one chest of 5,000 and a stick in the rest. */
+    private static final ResourceLocation RARE = Ids.parse("justenoughstructures_gametest:chests/rare_loot");
 
     private ChanceTextTests() {
     }
@@ -74,6 +79,48 @@ public final class ChanceTextTests {
     }
 
     /**
+     * A table whose chances are worked out lists everything it can give, however rare: the test mod's
+     * diamond comes in one chest of 5,000. Its chance reads {@code <0.1%} in its row and its tooltip,
+     * not 0.0%, which reads as never. Rolled odds never list anything under one in 2,000 rolls, which
+     * reads 0.1%. The same goes for the lines of the layout's Combined chances tooltip, and for a
+     * table's Empty and failed rolls lines. Other chances read as they did.
+     */
+    public static void workedOutRareLootIsNeverShownAsNothing(GameTestHelper helper) {
+        MinecraftServer server = helper.getLevel().getServer();
+        LootOdds odds = LootMath.withWorkedOutChances(server, LootRolls.odds(LootRolls.level(server), RARE, 2000, 5L));
+        LootOdds.Row diamond = odds.rows().stream().filter(r -> r.example().is(Items.DIAMOND)).findFirst().orElse(null);
+        helper.assertTrue(odds.workedOut() && diamond != null, RARE + " wasn't worked out with its diamond: worked out " + odds.workedOut()
+                + ", " + odds.rows().size() + " rows");
+        float chance = (float) diamond.hits() / odds.rolls();
+        String under = Component.translatable("screen.justenoughstructures.rare_chance").getString();
+        String row = OddsList.percent(chance);
+        String tip = argument(OddsList.tooltip(diamond, chance, 1, "chest"), "screen.justenoughstructures.tip_chance", 1);
+        JustEnoughStructures.LOGGER.info("In the test of rare worked-out loot: the diamond's chance is {}, which reads {} in its row and {} in its tooltip",
+                chance, row, tip);
+        helper.assertTrue(chance > 0 && chance < 0.0005f, "the diamond's worked-out chance is " + chance + ", not one in 5,000");
+        helper.assertTrue(row.equals(under), "a diamond in one chest of 5,000 reads " + row + " in its row, not " + under);
+        helper.assertTrue(tip.equals(under), "a diamond in one chest of 5,000 reads " + tip + " in its tooltip, not " + under);
+        // In a layout with one chest of the table, as the Combined chances tooltip shows it.
+        String combined = argument(List.of(OddsList.atLeastOne(chance)), "screen.justenoughstructures.tip_at_least_one", 0);
+        String fromTable = argument(List.of(OddsList.fromTable("Rare loot", chance, "1 x Chest")), "screen.justenoughstructures.tip_from_table", 1);
+        // Rolled a million times, of which three gave nothing, or three failed.
+        String empty = argument(List.of(OddsList.emptyRolls(new LootOdds(RARE, 1_000_000, 3, odds.rows()))), "screen.justenoughstructures.empty_rolls", 0);
+        String failed = argument(List.of(OddsList.failedRolls(new LootOdds(RARE, 1_000_000, 0, odds.rows(), 3))), "screen.justenoughstructures.failed_rolls", 0);
+        JustEnoughStructures.LOGGER.info("In the test of rare worked-out loot: in Combined chances it reads {} in the layout and {} from its table;"
+                + " three empty rolls in a million read {}, three failed {}", combined, fromTable, empty, failed);
+        helper.assertTrue(combined.equals(under), "a diamond in one chest of 5,000 reads " + combined + " in the layout's Combined chances, not " + under);
+        helper.assertTrue(fromTable.equals(under), "a diamond in one chest of 5,000 reads " + fromTable + " from its table in Combined chances, not " + under);
+        helper.assertTrue(empty.equals(under), "three empty rolls in a million read " + empty + ", not " + under);
+        helper.assertTrue(failed.equals(under), "three failed rolls in a million read " + failed + ", not " + under);
+        String usualLines = argument(List.of(OddsList.atLeastOne(0.0123f)), "screen.justenoughstructures.tip_at_least_one", 0) + " "
+                + argument(List.of(OddsList.emptyRolls(new LootOdds(RARE, 2000, 500, odds.rows()))), "screen.justenoughstructures.empty_rolls", 0);
+        helper.assertTrue(usualLines.equals("1.2% 25.0%"), "1.23% in Combined chances and 500 empty rolls in 2000 read " + usualLines);
+        String usual = OddsList.percent(1 / 2000f) + " " + OddsList.percent(0.0123f) + " " + OddsList.percent(0.25f);
+        helper.assertTrue(usual.equals("0.1% 1.2% 25%"), "one in 2000, 1.23% and 25% read " + usual);
+        helper.succeed();
+    }
+
+    /**
      * Chances read the same whatever language the computer is set to, as the rest of the game's
      * numbers do. On a German one some read "12,5%" beside others reading "0.5%", and on one that
      * writes its own digits, those digits.
@@ -102,9 +149,9 @@ public final class ChanceTextTests {
         helper.succeed();
     }
 
-    /** What a tooltip line with that key was given in that place, as text. */
+    /** What a tooltip line with that key, or a part of the line, was given in that place, as text. */
     private static String argument(List<Component> lines, String key, int index) {
-        return lines.stream().map(Component::getContents)
+        return lines.stream().flatMap(line -> Stream.concat(Stream.of(line), line.getSiblings().stream())).map(Component::getContents)
                 .filter(c -> c instanceof TranslatableContents t && t.getKey().equals(key))
                 .map(c -> String.valueOf(((TranslatableContents) c).getArgs()[index])).findFirst().orElse("(no " + key + " line)");
     }
@@ -136,7 +183,7 @@ public final class ChanceTextTests {
     }
 
     /** A line of JES's English lang file, read from the mod's own resources. */
-    private static String english(String key) {
+    static String english(String key) {
         try (InputStream in = JustEnoughStructures.class.getClassLoader().getResourceAsStream("assets/justenoughstructures/lang/en_us.json")) {
             if (in == null) {
                 throw new AssertionError("JES's en_us.json isn't on the classpath");

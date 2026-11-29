@@ -14,6 +14,9 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Function;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
@@ -159,6 +162,37 @@ public final class FoundIn {
     }
 
     /**
+     * The row for the item of whichever of these tables gives it most often, with its chance per
+     * container, or null until one of their odds is known and gives it.
+     */
+    public static Best best(Item item, Set<ResourceLocation> tables) {
+        Best best = null;
+        for (ResourceLocation table : tables) {
+            LootOdds odds = ClientRequests.odds(table).getNow(null);
+            if (odds == null || odds.rolls() == 0) {
+                continue;
+            }
+            for (LootOdds.Row r : odds.rows()) {
+                float chance = (float) r.hits() / odds.rolls();
+                if (r.example().is(item) && (best == null || chance > best.chance())) {
+                    best = new Best(r, chance);
+                }
+            }
+        }
+        return best;
+    }
+
+    /** A table's row for an item, and its chance in each container. */
+    public record Best(LootOdds.Row row, float chance) {
+    }
+
+    /** The world's registries the client was sent, or none before it's in one. */
+    public static RegistryAccess registries() {
+        ClientPacketListener connection = Minecraft.getInstance().getConnection();
+        return connection == null ? null : connection.registryAccess();
+    }
+
+    /**
      * A chance from {@link #chance} as a short percentage, with a decimal place for rare things. The
      * item is listed, so it can come: a chance that would read 0.0%, or rolls that never gave it,
      * read {@code <0.1%}.
@@ -170,10 +204,16 @@ public final class FoundIn {
         if (chance < 0) {
             return "...";
         }
-        if (chance < READS_AS_NOTHING) {
-            return Component.translatable("screen.justenoughstructures.rare_chance").getString();
-        }
-        return chance >= 0.1 ? Math.round(chance * 100) + "%" : String.format(Locale.ROOT, "%.1f%%", chance * 100);
+        return chance >= 0.1 ? Math.round(chance * 100) + "%" : tenthPercent(chance);
+    }
+
+    /**
+     * A chance of something that can come to a tenth of a percent, or {@code <0.1%} where that would
+     * read 0.0%, which reads as never.
+     */
+    public static String tenthPercent(double chance) {
+        return chance < READS_AS_NOTHING ? Component.translatable("screen.justenoughstructures.rare_chance").getString()
+                : String.format(Locale.ROOT, "%.1f%%", chance * 100);
     }
 
     /**

@@ -9,11 +9,13 @@ import com.finndog.justenoughstructures.capture.CaptureResult;
 import com.finndog.justenoughstructures.capture.StructureCapture;
 import com.finndog.justenoughstructures.capture.StructureSnapshot;
 import com.finndog.justenoughstructures.capture.TrialSpawners;
+import com.finndog.justenoughstructures.catalog.Availability;
 import com.finndog.justenoughstructures.catalog.StructureCatalog;
 import com.finndog.justenoughstructures.client.ClientRequests;
 import com.finndog.justenoughstructures.client.FoundIn;
 import com.finndog.justenoughstructures.client.ClientState;
 import com.finndog.justenoughstructures.client.CompassLink;
+import com.finndog.justenoughstructures.client.ConfigScreens;
 import com.finndog.justenoughstructures.client.Thumbnails;
 import com.finndog.justenoughstructures.client.render.Highlight;
 import com.finndog.justenoughstructures.client.render.SnapshotView;
@@ -40,7 +42,9 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 import net.minecraft.ChatFormatting;
 import net.minecraft.Util;
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.Options;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
@@ -68,6 +72,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
+import org.joml.Vector3f;
 //? if >=26.1 {
 /*import net.minecraft.nbt.NbtOps;
 *///?}
@@ -77,11 +82,15 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
     private static final int PAD = 6;
     /** Where the panels start, below the Back and Forward bar. */
     private static final int TOP = NavBar.TOP;
+    /** The settings button on the mod's row, and the gap after it, which the row's band gives up while it shows. */
+    private static final int CONFIG_ROOM = ArrowButton.SIZE + 2;
     /** How far the details panel sits down to make room for its tabs, as JEI's recipe panel does. */
     private static final int TABS = 21;
     private static final ItemStack MARKERS_ICON = new ItemStack(Items.CHEST);
     private static final ItemStack MOB_MARKERS_ICON = new ItemStack(Items.SPAWNER);
     private static final ItemStack GROUND_ICON = new ItemStack(Items.GRASS_BLOCK);
+    // The eye of ender, as the game's game mode switcher shows spectator mode.
+    private static final ItemStack FLY_ICON = new ItemStack(Items.ENDER_EYE);
     /** Room left of the layer slider for the dark end that holds its icon. */
     private static final int LAYERS_ICON_ROOM = 14;
     private static final ResourceLocation MAXIMISE_ICON = JustEnoughStructures.id("textures/gui/maximise.png");
@@ -108,10 +117,29 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
     private Button rerollButton;
     private IconButton markersButton;
     private IconButton groundButton;
+    private IconButton resetButton;
+    private IconButton flyButton;
+    /** Whether the fly button's label was last set for flying. */
+    private boolean flyLabelFor;
+    /** Fly speed in steps of double from the usual, -2 (a quarter) to 3 (eight times), kept for the session. */
+    private static int flySpeedStep;
+    /** The wheel turned towards the next speed step, for wheels that turn in small amounts. */
+    private double flyScroll;
+    /** Until when the fly speed shows over the preview after it changes. */
+    private long flySpeedUntil;
+    /** Mouse buttons pressed while flying, one bit each: their releases are fly mode's too. */
+    private int flyPresses;
+    /** Set while opening what's at the crosshair, which needs no turning to. */
+    private boolean fromCrosshair;
     private IconButton maximiseButton;
     private IconButton locateButton;
     private IconButton compassButton;
     private Boolean compassPointing;
+    /** On the mod's row, just inside its right arrow: the settings of the mod that row names. */
+    private ArrowButton configButton;
+    /** The structure the settings button was last set up for, and the mod whose settings it opens, or null for none. */
+    private StructureCatalog.Entry configFor;
+    private String configMod;
     private LayerSlider slider;
     private Button chestReroll;
     private Button chestPrev;
@@ -300,6 +328,7 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
             info.onOpenBlocks(this::openBlocks);
             info.onMove(Nav::remember);
             info.onEditNotes(this::openNotes);
+            info.onOpenSettings(this::openSettings);
         }
         // Side panels need room; below that, or when maximised, the preview takes the whole width.
         sides = !ClientState.maximised && width >= 330;
@@ -348,6 +377,12 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
                 Component.translatable("screen.justenoughstructures.previous_structure"), b -> step(-1, false)));
         addRenderableWidget(new ArrowButton(centreX + centreW - 19, TOP + 19, false,
                 Component.translatable("screen.justenoughstructures.next_structure"), b -> step(1, false)));
+        // The settings of the mod the top row names, just inside its right arrow. The row's band gives
+        // up the room while it shows.
+        configButton = addRenderableWidget(new ArrowButton(centreX + centreW - 19 - CONFIG_ROOM, TOP + 4, Icons.SETTINGS,
+                Component.empty(), b -> openSettings(configMod)));
+        configFor = null;
+        updateConfigButton();
 
         viewX = centreX + 6;
         viewY = TOP + 35;
@@ -359,7 +394,7 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         // the row is too narrow for its label.
         Component rerollLabel = Component.translatable("screen.justenoughstructures.reroll");
         int rerollWide = LabelledIconButton.widthFor(font, rerollLabel, Icons.LARGE);
-        int others = 22 + 22 + 24;
+        int others = 22 + 22 + 22 + 24;
         int sliderRoom = LayerSlider.LABEL_WIDTH + LAYERS_ICON_ROOM;
         boolean sliderRow = viewW - (22 + others) < sliderRoom;
         boolean roomy = sliderRow ? viewW >= rerollWide + 2 + others - 4 : viewW - (rerollWide + 2 + others) >= sliderRoom;
@@ -409,8 +444,14 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         Component shortcut = Component.translatable("screen.justenoughstructures.reroll_tooltip");
         rerollButton.setTooltip(Tooltip.create(roomy ? shortcut : rerollLabel.copy().append("\n").append(shortcut)));
         bx += rerollW + 2;
-        addRenderableWidget(new IconButton(bx, buttonsY, Icons.HOUSE,
-                Component.translatable("screen.justenoughstructures.reset"), b -> viewport.resetCamera()));
+        resetButton = addRenderableWidget(new IconButton(bx, buttonsY, Icons.HOUSE,
+                Component.translatable("screen.justenoughstructures.reset"), b -> {
+            stopFlying(true);
+            viewport.resetCamera();
+        }));
+        bx += 22;
+        flyButton = addRenderableWidget(new IconButton(bx, buttonsY, () -> FLY_ICON, viewport::flying, flyLabel(), b -> toggleFlying()));
+        flyLabelFor = viewport.flying();
         bx += 22;
         markersButton = addRenderableWidget(new IconButton(bx, buttonsY, () -> markerKind() == MarkerKind.MOBS ? MOB_MARKERS_ICON : MARKERS_ICON,
                 () -> ClientState.markers && !markersSecret(), markersLabel(), b -> {
@@ -517,6 +558,12 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         updateLocateButton();
         updateMarkersButton();
         updateCompassButton();
+        updateConfigButton();
+        // Checked here as well as each frame, as a window can lose the focus and get it back between frames.
+        if (viewport.flying() && !FlyInput.windowActive()) {
+            stopFlying(false);
+        }
+        updateFlyButton();
         // The search looks through loot too, so it's run again whenever the loot index changes.
         if (FoundIn.changes() != seenIndex) {
             seenIndex = FoundIn.changes();
@@ -817,6 +864,14 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         return catalog != null && result != null && !viewport.meshing();
     }
 
+    /**
+     * Whether the preview tints what {@code key} is about, such as "block:minecraft:chest", found and
+     * built for the current cut. Test hook for the scripted scenarios.
+     */
+    public boolean highlightReady(String key) {
+        return key.equals(highlightKey) && highlight != null && view != null && highlight.ready(view.sliceY());
+    }
+
     public CaptureResult result() {
         return result;
     }
@@ -947,6 +1002,14 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         if (view == null) {
             return;
         }
+        if (viewport.flying()) {
+            // Flying, the camera stays where it is and only turns to face it, such as the next one the
+            // popup's arrows go to. What the crosshair opened is in front of it already.
+            if (!fromCrosshair) {
+                viewport.face(x, y, z);
+            }
+            return;
+        }
         StructureViewport.Camera now = viewport.camera();
         // The first one is seen from the same distance every time; going on to the next keeps a zoom the player chose.
         float distance = tourFrom != null && tourZoom > 0 ? tourZoom : TOUR_DISTANCE;
@@ -954,7 +1017,7 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
             tourFrom = now;
             tourSlice = view.sliceY();
         }
-        StructureViewport.Camera to = new StructureViewport.Camera(now.yaw(), now.pitch(), distance, (float) x, (float) y, (float) z);
+        StructureViewport.Camera to = new StructureViewport.Camera(now.yaw(), now.pitch(), distance, (float) x, (float) y, (float) z, now.moved());
         int keep = top > tourSlice ? view.size().getY() : tourSlice;
         int slice = viewport.blocked(to, target, keep) ? top : keep;
         if (slice != view.sliceY()) {
@@ -967,6 +1030,181 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
     /** The block a mob's middle is in, which stands for where it is, as a block does for a container. */
     private static BlockPos mobBlock(Entity mob) {
         return BlockPos.containing(mob.getX(), mob.getY() + mob.getBbHeight() / 2, mob.getZ());
+    }
+
+    // ------------------------------------------------------------------ flying
+
+    private void toggleFlying() {
+        if (viewport.flying()) {
+            stopFlying(true);
+        } else {
+            startFlying();
+        }
+    }
+
+    /** Starts flying through the structure from where the camera is. The mouse is taken in the next frame. */
+    private void startFlying() {
+        if (view == null || picking != Picking.NONE) {
+            return;
+        }
+        viewport.startFlying();
+        setFocused(null);
+        updateFlyButton();
+    }
+
+    /**
+     * Stops flying, the camera staying where it is and turning from then on around what's at the
+     * crosshair. With {@code warp} the cursor comes back at the crosshair; without, it stays where it
+     * is, for a window that has lost the focus.
+     */
+    private void stopFlying(boolean warp) {
+        if (viewport.flying()) {
+            float ahead = -1f;
+            Optional<StructureViewport.Hit> hit = viewport.pick(viewX + viewW / 2.0, viewY + viewH / 2.0);
+            if (hit.isPresent()) {
+                Vector3f eye = viewport.eye();
+                Entity mob = hit.get().entity();
+                BlockPos pos = hit.get().pos();
+                ahead = mob != null ? eye.distance((float) mob.getX(), (float) (mob.getY() + mob.getBbHeight() / 2), (float) mob.getZ())
+                        : eye.distance(pos.getX() + 0.5f, pos.getY() + 0.5f, pos.getZ() + 0.5f);
+            }
+            viewport.stopFlying(ahead);
+        }
+        FlyInput.release(this, viewX + viewW / 2.0, viewY + viewH / 2.0, warp);
+        flyPresses = 0;
+        updateFlyButton();
+    }
+
+    /**
+     * Fly mode's part of a frame. Takes the mouse while nothing else needs it and gives it back when
+     * something does, like a popup, so nothing has to remember to give it back, then turns and moves
+     * the camera for the mouse and the keys held.
+     */
+    private void flyFrame(float seconds) {
+        if (viewport.flying() && !FlyInput.windowActive()) {
+            stopFlying(false);
+        }
+        boolean want = viewport.flying() && view != null && popup == null && side() == null && foundIn == null && notes == null
+                && picking == Picking.NONE && FlyInput.canGrab(this);
+        double cx = viewX + viewW / 2.0;
+        double cy = viewY + viewH / 2.0;
+        if (want && !FlyInput.grabbed(this)) {
+            // Space would press whichever button has the keyboard, such as the fly button just clicked.
+            setFocused(null);
+            pressedInViewport = false;
+            flyPresses = 0;
+            FlyInput.grab(this, cx, cy);
+        } else if (!want && FlyInput.grabbed(this)) {
+            FlyInput.release(this, cx, cy, true);
+        }
+        if (!FlyInput.grabbed(this)) {
+            return;
+        }
+        float[] turn = FlyInput.turn();
+        if (turn[0] != 0 || turn[1] != 0) {
+            viewport.look(turn[0], turn[1]);
+        }
+        KeyMapping[] keys = FlyInput.movement();
+        float forward = held(keys[0]) - held(keys[1]);
+        float right = held(keys[3]) - held(keys[2]);
+        float up = held(keys[4]) - held(keys[5]);
+        if (forward != 0 || right != 0 || up != 0) {
+            float step = flySpeed() * (FlyInput.down(keys[6]) ? 2f : 1f) * seconds;
+            viewport.move(forward * step, right * step, up * step);
+        }
+    }
+
+    private static float held(KeyMapping key) {
+        return FlyInput.down(key) ? 1f : 0f;
+    }
+
+    /** How fast the camera flies, in blocks a second: quicker through bigger structures, then the speed the wheel set. */
+    private float flySpeed() {
+        float base = 4f;
+        if (view != null) {
+            float sx = view.size().getX(), sy = view.size().getY(), sz = view.size().getZ();
+            base = Math.max(4f, (float) Math.sqrt(sx * sx + sy * sy + sz * sz) / 8f);
+        }
+        return base * flySpeedFactor();
+    }
+
+    /** The speed the wheel set, from a quarter to eight times the usual. Test hook for the scripted scenarios. */
+    public float flySpeedFactor() {
+        return (float) Math.pow(2, flySpeedStep);
+    }
+
+    /** Whether the preview is flying through the structure. Test hook for the scripted scenarios. */
+    public boolean flying() {
+        return viewport.flying();
+    }
+
+    /** A step of the wheel while flying: faster or slower, shown over the preview for a second. */
+    private void stepFlySpeed(double delta) {
+        flyScroll += delta;
+        int steps = (int) flyScroll;
+        if (steps == 0) {
+            return;
+        }
+        flyScroll -= steps;
+        flySpeedStep = Math.max(-2, Math.min(3, flySpeedStep + steps));
+        flySpeedUntil = Util.getMillis() + 1000;
+    }
+
+    private Component flyLabel() {
+        Component label = Component.translatable(viewport.flying() ? "screen.justenoughstructures.fly_on" : "screen.justenoughstructures.fly_off");
+        return label.copy().append("\n").append(Component.translatable("screen.justenoughstructures.fly_shortcut"));
+    }
+
+    private void updateFlyButton() {
+        if (flyButton == null) {
+            return;
+        }
+        // Nothing to fly through until the structure shows, nor while picking something for Pack tools.
+        flyButton.active = view != null && picking == Picking.NONE;
+        if (flyLabelFor != viewport.flying()) {
+            flyLabelFor = viewport.flying();
+            flyButton.setLabel(flyLabel());
+        }
+    }
+
+    /** The line along the bottom of the preview while flying, naming the keys the player has bound. */
+    private Component flyHint() {
+        Options options = minecraft.options;
+        List<String> move = new ArrayList<>();
+        for (KeyMapping key : new KeyMapping[]{options.keyUp, options.keyLeft, options.keyDown, options.keyRight}) {
+            move.add(key.getTranslatedKeyMessage().getString());
+        }
+        // WASD reads best as one word; keys with longer names, like arrows, get a slash between them.
+        boolean letters = move.stream().allMatch(name -> name.length() == 1);
+        return Component.translatable("screen.justenoughstructures.fly_hint", String.join(letters ? "" : "/", move),
+                options.keyJump.getTranslatedKeyMessage(), options.keyShift.getTranslatedKeyMessage());
+    }
+
+    /** Opens the container, spawner or mob at the crosshair, by its marker or by itself, as a click on it in the preview does. */
+    private void openAtCrosshair() {
+        double cx = viewX + viewW / 2.0;
+        double cy = viewY + viewH / 2.0;
+        fromCrosshair = true;
+        try {
+            for (Marker m : markerRects) {
+                if (onMarker(m, cx, cy) && openMarker(m)) {
+                    Gui.clickSound();
+                    return;
+                }
+            }
+            openPicked(viewport.pick(cx, cy));
+        } finally {
+            fromCrosshair = false;
+        }
+    }
+
+    /** A plus at the middle of the preview, white with a dark edge so it shows on light blocks and dark ones. */
+    private static void crosshair(GuiGraphics g, int cx, int cy) {
+        g.fill(cx - 5, cy - 1, cx + 6, cy + 2, 0x90000000);
+        g.fill(cx - 1, cy - 5, cx + 2, cy - 1, 0x90000000);
+        g.fill(cx - 1, cy + 2, cx + 2, cy + 6, 0x90000000);
+        g.fill(cx - 4, cy, cx + 5, cy + 1, 0xFFFFFFFF);
+        g.fill(cx, cy - 4, cx + 1, cy + 5, 0xFFFFFFFF);
     }
 
     /** Opens a loot table that isn't in this layout, in a popup by itself: its chances and a roll of it. */
@@ -1545,6 +1783,8 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         StructureSnapshot shown = view == null ? null : view.snapshot();
         String key = null;
         Function<StructureSnapshot, LongSet> wanted = null;
+        // Whether wanted reads nothing but the snapshot, which never changes, so it can run off the render thread.
+        boolean snapshotOnly = false;
         if (popup != null && popup.container != null && popup.count > 1 && foundIn == null) {
             // Every container the popup steps through, so where they all are shows beside it, except the
             // current one: its marker's white outline marks it, and the tint would hide it close up.
@@ -1598,11 +1838,13 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
                 }
                 return out;
             };
+            snapshotOnly = true;
         } else if (sides && popup == null && side() == null && foundIn == null) {
             InfoPanel.Hovered hovered = info.hoveredBlocks();
             if (hovered != null) {
                 key = hovered.key();
                 wanted = hovered.positions();
+                snapshotOnly = hovered.snapshotOnly();
             }
         }
         if (key == null && picking == Picking.SPAWNER && popup == null && side() == null && foundIn == null) {
@@ -1624,6 +1866,13 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
             highlightKey = key;
             highlightFor = shown;
             highlightLeftOut = viewport.leftOutCount();
+            if (snapshotOnly) {
+                // Every block of a kind means going through every block in the structure, which for a
+                // big one takes longer than a frame, so they're found off the render thread.
+                Function<StructureSnapshot, LongSet> find = wanted;
+                highlight = Highlight.finding(() -> find.apply(shown));
+                return highlight;
+            }
             LongSet positions = wanted.apply(shown);
             // Not where a chest minecart the preview left out stood: the tint and its marker would be over an empty spot.
             if (positions != null && (key.startsWith("popup:") || key.startsWith("loot:"))) {
@@ -1804,6 +2053,26 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         locate(true);
     }
 
+    /** The mod whose settings the settings button on the mod's row opens, or null while it isn't showing. Test hook for the scripted scenarios. */
+    public String configShown() {
+        return configButton != null && configButton.visible ? configMod : null;
+    }
+
+    /** Whether the structure on show generates in new worlds, and if not why and which mod, or null with none on show. Test hook for the scripted scenarios. */
+    public Availability selectedAvailability() {
+        return selected == null ? null : selected.availability();
+    }
+
+    /** The Info tab's Settings link, after "Replaced by" or "Turned off by", if it's showing. Test hook for the scripted scenarios. */
+    public int[] settingsLink() {
+        return info.settingsLinkSpot();
+    }
+
+    /** The mod the Info tab's Settings link opens, or null while it isn't showing. Test hook for the scripted scenarios. */
+    public String settingsLinkMod() {
+        return info.settingsLinkMod();
+    }
+
     /** Ctrl-clicking the compass button, which a scripted click can't do either. */
     public void pointCompassNow() {
         pointCompass();
@@ -1838,6 +2107,7 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
 
     /** Starts picking a chest or a spawner to change, from Pack tools. */
     void startPicking(Picking what) {
+        stopFlying(true);
         picking = what;
         closePopup();
         foundIn = null;
@@ -2100,9 +2370,12 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
             case "reroll" -> rerollButton;
             case "markers" -> markersButton;
             case "ground" -> groundButton;
+            case "reset" -> resetButton;
+            case "fly" -> flyButton;
             case "maximise" -> maximiseButton;
             case "locate" -> locateButton;
             case "compass" -> compassButton;
+            case "config" -> configButton;
             case "reroll_loot" -> chestReroll;
             case "next" -> chestNext;
             case "done" -> chestClose;
@@ -2149,6 +2422,11 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         return Optional.ofNullable(info.oddsRow(item));
     }
 
+    /** Where the open popup's list of chances drew the item's row, if it's on screen. Test hook for the scripted scenarios. */
+    public Optional<int[]> popupOddsRow(Item item) {
+        return popup == null ? Optional.empty() : Optional.ofNullable(popup.oddsRows.get(item));
+    }
+
     public Optional<int[]> chestSlotWithItem() {
         if (popup == null || popup.items == null) {
             return Optional.empty();
@@ -2163,6 +2441,11 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
 
     public boolean containerOpen() {
         return popup != null && popup.items != null;
+    }
+
+    /** The container the open popup shows, or null, as for a popup showing all of them. Test hook for the scripted scenarios. */
+    public StructureSnapshot.Container shownContainer() {
+        return popup == null || popup.overview() ? null : popup.container;
     }
 
     public boolean foundInOpen() {
@@ -2233,7 +2516,7 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
             // Restore the earlier zoom and centre, but keep the angle the player turned to.
             StructureViewport.Camera now = viewport.camera();
             StructureViewport.Camera back = new StructureViewport.Camera(now.yaw(), now.pitch(), tourFrom.distance(),
-                    tourFrom.focusX(), tourFrom.focusY(), tourFrom.focusZ());
+                    tourFrom.focusX(), tourFrom.focusY(), tourFrom.focusZ(), now.moved());
             if (refitAfterTour) {
                 // The zoom from before was for another size of preview: fit to this one instead.
                 viewport.setCamera(back);
@@ -2359,9 +2642,17 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         long now = System.nanoTime();
         float seconds = Math.min(0.1f, (now - lastFrame) / 1e9f);
         lastFrame = now;
-        // Turns slowly while the mouse is away, and stops where it is once the mouse is over it.
+        flyFrame(seconds);
+        if (FlyInput.centred()) {
+            // The hidden cursor's position means nothing, so the crosshair stands in for it, and the
+            // cursor just put back there is only heard of once it moves.
+            mouseX = viewX + viewW / 2;
+            mouseY = viewY + viewH / 2;
+        }
+        // Turns slowly while the mouse is away, and stops where it is once the mouse is over it. Only
+        // the default view turns: once the player moves the camera, it stays until Reset view.
         boolean overPreview = mouseX >= viewX && mouseX < viewX + viewW && mouseY >= viewY && mouseY < viewY + viewH;
-        if (ClientState.spin && view != null && !overPreview && !(pressedInViewport && dragged)) {
+        if (ClientState.spin && view != null && !viewport.flying() && !overPreview && !(pressedInViewport && dragged)) {
             viewport.spin(seconds * 12f);
         }
 
@@ -2513,8 +2804,13 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         int bandW = centreW - 38;
         String top = selected == null ? title.getString() : StructureNames.mod(selected.id().getNamespace());
         String bottom = selected == null ? "" : StructureNames.structure(selected.id());
-        Gui.band(g, font, top, bandX, TOP + 4, bandW, 13);
+        Gui.band(g, font, top, bandX, TOP + 4, bandW - configRoom(), 13);
         Gui.band(g, font, bottom, bandX, TOP + 19, bandW, 13);
+    }
+
+    /** What the settings button takes from the end of the mod's row while it shows. */
+    private int configRoom() {
+        return configButton != null && configButton.visible ? CONFIG_ROOM : 0;
     }
 
     /** The full name when a title row had to cut it short, for its tooltip. */
@@ -2524,7 +2820,8 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         }
         String name = StructureNames.structure(selected.id());
         String mod = StructureNames.mod(selected.id().getNamespace());
-        if (mouseY >= TOP + 4 && mouseY < TOP + 17 && font.width(mod) > centreW - 42) {
+        int room = configRoom();
+        if (mouseY >= TOP + 4 && mouseY < TOP + 17 && mouseX < centreX + centreW - 19 - room && font.width(mod) > centreW - 42 - room) {
             return List.of(Component.literal(mod));
         }
         if (mouseY >= TOP + 19 && mouseY < TOP + 32 && font.width(name) > centreW - 42) {
@@ -2635,7 +2932,10 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         }
         headerOverflow = null;
         headerLines = 1;
-        if (locateText != null && picking == Picking.NONE) {
+        if (viewport.flying() && Util.getMillis() < flySpeedUntil) {
+            String factor = flySpeedStep >= 0 ? Integer.toString(1 << flySpeedStep) : flySpeedStep == -1 ? "0.5" : "0.25";
+            g.drawString(font, Component.translatable("screen.justenoughstructures.fly_speed", factor).getString(), headerTextX(), viewY + 6, 0xFFE0E0E0, true);
+        } else if (locateText != null && picking == Picking.NONE) {
             int room = Math.max(0, overlayLeft() - 4 - headerTextX());
             headerRoom = room;
             int colour = locateFound ? 0xFF9CE89C : locateUntil == Long.MAX_VALUE ? 0xFFE0E0E0 : 0xFFFF9C9C;
@@ -2658,8 +2958,11 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
         } else if (picking != Picking.NONE) {
             pickingStrip(g, mouseX, mouseY);
         } else {
-            Gui.fineClipped(g, font, Component.translatable("screen.justenoughstructures.controls").getString(),
-                    viewX + 6, viewY + viewH - 3 - Gui.fineLine(font), viewW - 12, 0xFFE0E0E0);
+            Component controls = viewport.flying() ? flyHint() : Component.translatable("screen.justenoughstructures.controls");
+            Gui.fineClipped(g, font, controls.getString(), viewX + 6, viewY + viewH - 3 - Gui.fineLine(font), viewW - 12, 0xFFE0E0E0);
+        }
+        if (FlyInput.grabbed(this)) {
+            crosshair(g, viewX + viewW / 2, viewY + viewH / 2);
         }
         Gui.endScissor(g);
 
@@ -3065,6 +3368,10 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
     // What takes a click at a point takes the narration there too, in the same order.
     @Override
     NarrationSupplier narrationAt(double mouseX, double mouseY) {
+        if (FlyInput.grabbed(this)) {
+            // The hidden cursor is over nothing in particular, so the narrator says how to fly instead.
+            return Narration.row(Component.translatable("screen.justenoughstructures.fly_narration", flyHint()));
+        }
         NarrationSupplier bar = navBar.narrationAt(mouseX, mouseY);
         if (bar != null || notes != null) {
             return bar;
@@ -3115,6 +3422,14 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        if (FlyInput.grabbed(this)) {
+            // Flying, with the cursor hidden where its position means nothing, every press is fly
+            // mode's. Letting go of the left button opens what's at the crosshair.
+            if (button >= 0 && button < 32) {
+                flyPresses |= 1 << button;
+            }
+            return true;
+        }
         // A click outside the search unfocuses it, as with any text box, so the next keys go to the
         // browser again (like R for a new layout) instead of typing.
         if (search.isFocused() && !search.isMouseOver(mouseX, mouseY)) {
@@ -3258,6 +3573,10 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
 
     @Override
     public boolean mouseDragged(double mouseX, double mouseY, int button, double dx, double dy) {
+        if (FlyInput.grabbed(this)) {
+            // The camera turns with the mouse anyway, held button or not.
+            return true;
+        }
         if (notes != null) {
             return super.mouseDragged(mouseX, mouseY, button, dx, dy);
         }
@@ -3282,6 +3601,20 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
 
     @Override
     public boolean mouseReleased(double mouseX, double mouseY, int button) {
+        if (FlyInput.grabbed(this)) {
+            boolean ours = button >= 0 && button < 32 && (flyPresses & 1 << button) != 0;
+            if (ours) {
+                flyPresses &= ~(1 << button);
+                if (button == InputConstants.MOUSE_BUTTON_LEFT) {
+                    openAtCrosshair();
+                }
+                return true;
+            }
+            // Pressed before flying, like the click on the fly button: let go of it as usual, though
+            // at the crosshair, as the cursor's position means nothing now.
+            mouseX = viewX + viewW / 2.0;
+            mouseY = viewY + viewH / 2.0;
+        }
         if (notes != null) {
             return super.mouseReleased(mouseX, mouseY, button);
         }
@@ -3314,6 +3647,10 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
+        if (FlyInput.grabbed(this)) {
+            stepFlySpeed(delta);
+            return true;
+        }
         if (notes != null) {
             if (notes.contains(mouseX, mouseY)) {
                 super.mouseScrolled(mouseX, mouseY, delta);
@@ -3372,6 +3709,20 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
             picking = Picking.NONE;
             return true;
         }
+        if (key == InputConstants.KEY_ESCAPE && viewport.flying()) {
+            stopFlying(true);
+            return true;
+        }
+        if (FlyInput.grabbed(this) && (FlyInput.movementKey(key) || key == InputConstants.KEY_SPACE || key == InputConstants.KEY_RETURN
+                || key == InputConstants.KEY_NUMPADENTER || key == InputConstants.KEY_TAB)) {
+            // The movement keys are read each frame, and win over the browser's own shortcuts while
+            // flying. Space, Return and Tab would work whichever button has the keyboard.
+            return true;
+        }
+        if (key == InputConstants.KEY_F && !search.isFocused() && popup == null && side() == null && foundIn == null && picking == Picking.NONE) {
+            toggleFlying();
+            return true;
+        }
         if (key == InputConstants.KEY_U && !search.isFocused()) {
             ItemStack hovered = popup != null || side() != null ? popupHovered : info.hoveredStack();
             if (!hovered.isEmpty()) {
@@ -3418,6 +3769,9 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
 
     @Override
     public void removed() {
+        // Another screen is opening, or the world is showing again: the mouse is given back now, as
+        // nothing else would. If the game has taken it already, it's left to the game.
+        stopFlying(true);
         if (notes != null) {
             notes.save();
         }
@@ -3462,6 +3816,50 @@ public class JesScreen extends BackdropScreen implements Nav.Page {
             }
             compassButton.setLabel(label);
         }
+    }
+
+    /**
+     * Only in single player, where a mod's settings are this world's, and only when the mod the row
+     * names has a settings screen. Which mod that is is worked out once per structure.
+     */
+    private void updateConfigButton() {
+        if (selected != configFor) {
+            configFor = selected;
+            configMod = selected == null || !minecraft.hasSingleplayerServer() ? null : ConfigScreens.modFor(selected);
+            if (configMod != null) {
+                configButton.setLabel(Component.translatable("screen.justenoughstructures.config", JustEnoughStructures.modName(configMod))
+                        .append("\n").append(Component.translatable("screen.justenoughstructures.config_hint").withStyle(ChatFormatting.GRAY)));
+            }
+        }
+        configButton.visible = configMod != null;
+    }
+
+    /**
+     * Opens a mod's settings screen, from the mod's row or the Info tab. Closing it comes back here.
+     * One that can't be opened says so over the preview.
+     */
+    private void openSettings(String mod) {
+        ConfigScreens screens = ConfigScreens.get();
+        if (mod == null || screens == null) {
+            return;
+        }
+        try {
+            Screen screen = screens.open(mod, this);
+            if (screen != null) {
+                picking = Picking.NONE;
+                minecraft.setScreen(screen);
+                return;
+            }
+        } catch (Throwable t) {
+            JesLog.warnOnce("config_screen_" + mod, "Couldn't open the settings screen of {}", mod, t);
+            // A screen that broke as it opened is replaced by this one again.
+            if (minecraft.screen != this) {
+                minecraft.setScreen(this);
+            }
+        }
+        locateText = Component.translatable("screen.justenoughstructures.config_failed", JustEnoughStructures.modName(mod));
+        locateFound = false;
+        locateUntil = Util.getMillis() + LOCATE_FAILURE_MILLIS;
     }
 
     /** Ctrl-click: the compass starts searching straight away, and the browser gets out of the way. */

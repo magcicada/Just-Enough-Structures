@@ -26,9 +26,9 @@ public final class LangFileTests {
     /** A JES lang key written out whole in quotes. One followed by + is the start of a key built in code. */
     private static final Pattern KEY = Pattern.compile(
             "\"((?:screen|config|commands|viewer|key|pack)\\.justenoughstructures\\.[a-z0-9_.]*[a-z0-9_])\"(\\s*\\+)?");
-    /** A translatable line with its key and fallback both written out. */
+    /** A translatable line with its key and fallback both written out, and any arguments after them. */
     private static final Pattern FALLBACK = Pattern.compile(
-            "Component\\.translatableWithFallback\\(\\s*\"([^\"]+)\"\\s*,\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*\\)");
+            "Component\\.translatableWithFallback\\(\\s*\"([^\"]+)\"\\s*,\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*[,)]");
 
     private LangFileTests() {
     }
@@ -94,6 +94,20 @@ public final class LangFileTests {
         helper.assertTrue(keys > 0, "found no lang keys under " + root.resolve("src/main/java"));
         helper.assertTrue(missing.isEmpty(), "en_us.json has no line for " + String.join(", ", missing));
         helper.assertTrue(different.isEmpty(), "a fallback doesn't match en_us.json: " + String.join("; ", different));
+        helper.succeed();
+    }
+
+    /**
+     * The hint along the bottom of the preview while flying says how to stop before anything else. It's
+     * cut short where the preview is too narrow for it, as at GUI scale 2 in a 1600 x 900 window, and
+     * can't be hovered to be read in full while the mouse turns the camera.
+     */
+    public static void flyHintSaysHowToStopFirst(GameTestHelper helper) {
+        String hint = read().get("screen.justenoughstructures.fly_hint");
+        helper.assertTrue(hint != null, "en_us.json has no fly hint");
+        String first = hint.split(",")[0];
+        JustEnoughStructures.LOGGER.info("In the test of the fly hint: it reads \"{}\", and starts \"{}\"", hint, first);
+        helper.assertTrue(first.contains("Esc"), "the fly hint starts \"" + first + "\", so a hint cut short loses how to stop: \"" + hint + "\"");
         helper.succeed();
     }
 

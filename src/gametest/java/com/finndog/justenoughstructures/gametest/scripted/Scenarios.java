@@ -50,6 +50,13 @@ public final class Scenarios {
             case "spin" -> spin(mc);
             case "teleport" -> teleport(mc);
             case "compass" -> CompassScenario.build(mc);
+            case "config" -> ConfigScenario.build(mc);
+            case "config_link" -> ConfigScenario.link(mc);
+            case "config_owner" -> ConfigScenario.owner(mc);
+            case "config_msl" -> ConfigScenario.msl(mc);
+            case "thumbnails" -> ThumbnailScenario.build(mc);
+            case "command_only" -> CommandOnlyScenario.build(mc);
+            case "blocks_snapshot" -> BlocksSnapshotScenario.build(mc);
             case "editor" -> EditorScenario.build(mc);
             case "containers" -> ContainerScenario.build(mc);
             case "details" -> DetailsScenario.build(mc);
@@ -67,19 +74,25 @@ public final class Scenarios {
             case "inspect_zoom" -> InspectZoomScenario.build(mc);
             case "json_scroll" -> JsonScrollScenario.build(mc);
             case "mouse_left_alone" -> MouseLeftAloneScenario.build(mc);
+            case "fly" -> FlyCameraScenario.build(mc);
             case "faulty_renderer" -> FaultyRendererScenario.build(mc, FaultyRendererScenario.Fault.HALF_VERTEX);
             case "faulty_renderer_error" -> FaultyRendererScenario.build(mc, FaultyRendererScenario.Fault.OUT_OF_STACK);
             case "faulty_renderer_pose" -> FaultyRendererScenario.build(mc, FaultyRendererScenario.Fault.POSES);
+            case "faulty_renderer_game_buffers" -> FaultyRendererScenario.build(mc, FaultyRendererScenario.Fault.GAME_BUFFERS);
             case "faulty_fluid" -> FaultyFluidScenario.build(mc);
             case "faulty_mob_name" -> MobNameScenario.build(mc);
             case "faulty_minecart" -> LeftOutMinecartScenario.build(mc);
             case "spawners" -> SpawnersScenario.build(mc);
             case "back" -> BackScenario.build(mc);
             case "hover_spin" -> SpinScenario.build(mc);
+            case "spin_home" -> SpinHomeScenario.build(mc);
+            case "spin_home_clip" -> SpinHomeScenario.clip(mc);
             case "hover" -> HoverScenario.build(mc);
             case "marker_clicks" -> MarkerClicksScenario.build(mc);
             case "highlight" -> HighlightScenario.build(mc);
+            case "stalls" -> StallScenario.build(mc);
             case "loot_tab" -> LootTabScenario.build(mc);
+            case "kinds" -> KindsScenario.build(mc);
             case "pack_tools" -> PackToolsScenario.build(mc);
             case "pack_tools_edits" -> PackToolsEditsScenario.build(mc);
             case "scroll" -> ScrollScenario.build(mc);
@@ -96,10 +109,14 @@ public final class Scenarios {
             case "jei_same" -> JeiIndexScenario.same(mc);
             case "jei_reload" -> JeiIndexScenario.reload(mc);
             case "index_filling" -> IndexFillingScenario.build(mc);
+            case "modifier_items" -> ModifierItemsScenario.build(mc);
             case "placed" -> PlacedScenario.build(mc);
             case "ui_clicks" -> UiClicksScenario.build(mc);
             //? if ftbquests {
             case "ftb_quests" -> FtbQuestsScenario.build(mc);
+            //?}
+            //? if cloth_config {
+            case "settings_screen" -> SettingsScreenScenario.build(mc);
             //?}
             case "suite" -> suite(mc, System.getProperty("jes.autoshot.suite", "pack_tour,pack_tools"));
             default -> {

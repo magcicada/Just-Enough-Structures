@@ -2,6 +2,7 @@ package com.finndog.justenoughstructures.client.screen;
 
 import com.finndog.justenoughstructures.Ids;
 import com.finndog.justenoughstructures.JesLog;
+import com.finndog.justenoughstructures.JustEnoughStructures;
 import com.finndog.justenoughstructures.Nbt;
 import com.finndog.justenoughstructures.Regs;
 import com.finndog.justenoughstructures.capture.CaptureResult;
@@ -13,6 +14,7 @@ import com.finndog.justenoughstructures.catalog.StructureInfo;
 import com.finndog.justenoughstructures.client.ClientRequests;
 import com.finndog.justenoughstructures.client.ClientState;
 import com.finndog.justenoughstructures.client.CompassLink;
+import com.finndog.justenoughstructures.client.ConfigScreens;
 import com.finndog.justenoughstructures.client.Exports;
 import com.finndog.justenoughstructures.client.FoundIn;
 import com.finndog.justenoughstructures.client.render.Highlight;
@@ -118,6 +120,14 @@ final class InfoPanel {
     };
     /** Where the player's notes, or the line asking for some, were last drawn. Test hook for the scripted scenarios. */
     private int[] notesSpot;
+    /** Opens a mod's settings screen, given the mod's id. */
+    private Consumer<String> onOpenSettings = mod -> {
+    };
+    /** Where the Settings link after "Turned off" or "Replaced by" was last drawn. Test hook for the scripted scenarios. */
+    private int[] settingsLinkSpot;
+    /** The structure the Settings link was last worked out for, and the mod it opens, or null for none. */
+    private ResourceLocation settingsAskedFor;
+    private String settingsFor;
 
     private Tab tab = Tab.OVERVIEW;
     private int x, y, width, height;
@@ -251,6 +261,20 @@ final class InfoPanel {
         return notesSpot;
     }
 
+    /** Sets what happens when the Settings link of a structure a mod turned off or replaced is clicked. It gets that mod's id. */
+    void onOpenSettings(Consumer<String> action) {
+        onOpenSettings = action;
+    }
+
+    int[] settingsLinkSpot() {
+        return settingsLinkSpot;
+    }
+
+    /** The mod the Settings link opens, or null while it isn't showing. */
+    String settingsLinkMod() {
+        return settingsLinkSpot == null ? null : settingsFor;
+    }
+
     void setTab(Tab tab) {
         this.tab = tab;
         scroll.reset();
@@ -275,9 +299,14 @@ final class InfoPanel {
 
     /**
      * The blocks a row is about, for the preview to tint while it's hovered: {@code key} says which,
-     * and {@code positions} finds them in a snapshot, as {@link BlockPos#asLong}.
+     * and {@code positions} finds them in a snapshot, as {@link BlockPos#asLong}. With
+     * {@code snapshotOnly}, {@code positions} reads nothing but the snapshot, so it can run off the
+     * render thread.
      */
-    record Hovered(String key, Function<StructureSnapshot, LongSet> positions) {
+    record Hovered(String key, Function<StructureSnapshot, LongSet> positions, boolean snapshotOnly) {
+        Hovered(String key, Function<StructureSnapshot, LongSet> positions) {
+            this(key, positions, false);
+        }
     }
 
     /** What the row under the mouse is about in the preview, or null. */
@@ -306,6 +335,7 @@ final class InfoPanel {
         hoveredBlocks = null;
         highlightRows.clear();
         notesSpot = null;
+        settingsLinkSpot = null;
 
         // JEI's category tabs: icons only, the selected one joined to the panel below.
         for (Tab t : Tab.values()) {
@@ -435,6 +465,7 @@ final class InfoPanel {
         List<Holder<Biome>> biomes = biomes(def);
         if (!entry.availability().generates()) {
             cy = field(g, cy, "unavailable", unavailable(entry.availability()).getString());
+            cy = settingsLink(g, cy, mouseX, mouseY, clipTop, clipHeight);
         }
 
         // Where the world's generators place it, or in a world that places nothing, like a superflat
@@ -671,6 +702,56 @@ final class InfoPanel {
     private static String biomeName(Holder<Biome> biome) {
         return biome.unwrapKey().map(key -> Component.translatableWithFallback("biome." + Ids.of(key).getNamespace() + "." + Ids.of(key).getPath(),
                 StructureNames.pretty(Ids.of(key).getPath())).getString()).orElse("?");
+    }
+
+    /**
+     * Under "Turned off" or "Replaced by", a link to the settings of the mod that did it, for a
+     * structure on show in single player when that mod has a settings screen. Returns the y below it.
+     */
+    private int settingsLink(GuiGraphics g, int cy, int mouseX, int mouseY, int clipTop, int clipHeight) {
+        String mod = settingsMod(entry);
+        if (mod == null) {
+            return cy;
+        }
+        // Tucked under the line it's about, rather than after the whole gap that ends that field.
+        cy -= 2;
+        Component label = Component.translatable("screen.justenoughstructures.unavailable.settings");
+        int linkX = x + PAD - 1;
+        int linkWidth = Icons.SMALL + 2 + font.width(label);
+        int linkHeight = font.lineHeight + 3;
+        boolean over = inside(mouseX, mouseY, linkX, cy - 1, linkWidth, linkHeight, clipTop, clipHeight);
+        int ink = over ? Gui.ink(0xFF1F3F8F, Gui.LINK_HOVER_ON_DARK) : Gui.ink(0xFF3A55A0, Gui.LINK_ON_DARK);
+        Gui.icon(g, Icons.SETTINGS, linkX, cy - 1, Icons.SMALL, Icons.SMALL, ink, false);
+        g.drawString(font, label, linkX + Icons.SMALL + 2, cy, ink, false);
+        Component name = Component.translatable("screen.justenoughstructures.config", JustEnoughStructures.modName(mod));
+        if (over) {
+            hoveredText = List.of(name, Component.translatable("screen.justenoughstructures.config_hint").withStyle(ChatFormatting.GRAY));
+        }
+        settingsLinkSpot = new int[]{linkX + linkWidth / 2, cy + font.lineHeight / 2};
+        hotspots.add(new Hotspot(linkX, cy - 1, linkWidth, linkHeight, () -> onOpenSettings.accept(mod), Narration.button(name), true));
+        return cy + linkHeight + 4;
+    }
+
+    /**
+     * The mod whose settings the Settings link opens: the one that turned the structure off or put
+     * its own in its place, in single player, where a mod's settings are this world's, and only when
+     * it has a settings screen. Otherwise null. A replacement Moog's Structure Lib's Replace Vanilla
+     * setting makes is changed in that mod's settings, not the replacing mod's. Worked out once per
+     * structure.
+     */
+    private String settingsMod(StructureCatalog.Entry entry) {
+        Availability availability = entry.availability();
+        boolean byMod = availability.reason() == Availability.Reason.TURNED_OFF || availability.reason() == Availability.Reason.REPLACED;
+        if (!byMod || availability.by() == null || !Minecraft.getInstance().hasSingleplayerServer()) {
+            return null;
+        }
+        if (!entry.id().equals(settingsAskedFor)) {
+            settingsAskedFor = entry.id();
+            String mod = availability.reason() == Availability.Reason.REPLACED && StructureCatalog.replacedByMsl(entry.id())
+                    ? "moogs_structures" : availability.by();
+            settingsFor = ConfigScreens.canOpen(mod) ? mod : null;
+        }
+        return settingsFor;
     }
 
     /** Why a structure won't turn up in new worlds, in a sentence. */
@@ -937,6 +1018,9 @@ final class InfoPanel {
         double amount;
         final List<Component> from = new ArrayList<>();
         final Map<String, Integer> variants = new TreeMap<>();
+        /** Each kind's chance of none in the layout, and its first stack. */
+        final Map<String, Double> kindNone = new TreeMap<>();
+        final Map<String, ItemStack> kindExample = new TreeMap<>();
 
         Total(ItemStack example) {
             this.example = example;
@@ -944,6 +1028,27 @@ final class InfoPanel {
 
         float chance() {
             return (float) (1 - none);
+        }
+
+        List<OddsList.KindChance> kinds() {
+            List<OddsList.KindChance> out = new ArrayList<>();
+            kindNone.forEach((key, kindNone) -> out.add(new OddsList.KindChance(key, kindExample.get(key), 1 - kindNone)));
+            return out;
+        }
+
+        /** The stack the row shows now, cycling through its kinds as a table's rows do. */
+        ItemStack icon() {
+            if (kindNone.size() < 2) {
+                return kindExample.isEmpty() ? example : kindExample.values().iterator().next();
+            }
+            List<OddsList.KindChance> sorted = new ArrayList<>(kinds());
+            sorted.sort(Comparator.comparingDouble((OddsList.KindChance k) -> -k.chance()));
+            return OddsList.cycle(sorted.stream().map(OddsList.KindChance::example).toList(), example, System.currentTimeMillis());
+        }
+
+        String name() {
+            return kindNone.size() > 1 ? StructureNames.plainItem(example.getItem()).getString() : (kindExample.isEmpty() ? example : kindExample.values().iterator().next())
+                    .getHoverName().getString();
         }
     }
 
@@ -994,9 +1099,12 @@ final class InfoPanel {
                 Total total = totals.computeIfAbsent(row.example().getItem(), item -> new Total(row.example()));
                 total.none *= Math.pow(1 - p, n);
                 total.amount += n * (double) row.total() / table.rolls();
-                total.from.add(Component.literal("  ").append(Component.translatable("screen.justenoughstructures.tip_from_table",
-                        StructureNames.lootTable(e.getKey()), String.format(Locale.ROOT, "%.1f%%", p * 100), counted(kinds))).withStyle(ChatFormatting.DARK_AQUA));
+                total.from.add(OddsList.fromTable(StructureNames.lootTable(e.getKey()), p, counted(kinds)));
                 row.variants().forEach((variant, level) -> total.variants.merge(variant, level, Math::max));
+                for (OddsList.KindChance kind : OddsList.kinds(row, p)) {
+                    total.kindNone.merge(kind.key(), Math.pow(1 - kind.chance(), n), (a, b) -> a * b);
+                    total.kindExample.putIfAbsent(kind.key(), kind.example());
+                }
             }
         }
         List<Total> rows = new ArrayList<>(totals.values());
@@ -1013,18 +1121,18 @@ final class InfoPanel {
             String amount = amounts.get(total);
             boolean hovered = inside(mouseX, mouseY, x + 2, cy, contentRight - x - 2, OddsList.ROW, clipTop, clipHeight);
             if (cy + OddsList.ROW >= clipTop && cy <= clipTop + clipHeight) {
-                OddsList.drawRow(g, font, total.example, total.example.getHoverName().getString(), amount, chance, x, cy, contentRight, hovered, detailRoom);
+                OddsList.drawRow(g, font, total.icon(), total.name(), amount, chance, x, cy, contentRight, hovered, detailRoom);
             }
             if (hovered) {
                 List<Component> lines = new ArrayList<>();
-                lines.add(Component.translatable("screen.justenoughstructures.tip_at_least_one", String.format(Locale.ROOT, "%.1f%%", chance * 100)).withStyle(ChatFormatting.GRAY));
+                lines.add(OddsList.atLeastOne(chance));
                 lines.add((total.amount >= 0.95
                         ? Component.translatable("screen.justenoughstructures.tip_in_all", Math.max(1, Math.round(total.amount)))
                         : Component.translatable("screen.justenoughstructures.tip_on_average", String.format(Locale.ROOT, "%.1f", total.amount))).withStyle(ChatFormatting.GRAY));
                 lines.add(Component.translatable("screen.justenoughstructures.tip_from").withStyle(ChatFormatting.GRAY));
                 lines.addAll(total.from);
-                lines.addAll(OddsList.variantLines(total.variants));
-                hoveredStack = total.example;
+                lines.addAll(total.kindNone.isEmpty() ? OddsList.variantLines(total.variants) : OddsList.kindLines(total.kinds(), total.variants));
+                hoveredStack = total.icon();
                 hoveredExtra = lines;
             }
             ItemStack example = total.example;
@@ -1152,9 +1260,10 @@ final class InfoPanel {
         for (LootOdds.Row row : rows) {
             float chance = (float) row.hits() / odds.rolls();
             boolean hovered = inside(mouseX, mouseY, x + 2, cy, contentRight - x - 2, OddsList.ROW, clipTop, clipHeight);
-            OddsList.drawRow(g, font, row.example(), names.get(row), OddsList.counts(row), chance, x, cy, contentRight, hovered, detailRoom);
+            ItemStack shown = OddsList.icon(row);
+            OddsList.drawRow(g, font, shown, names.get(row), OddsList.counts(row), chance, x, cy, contentRight, hovered, detailRoom);
             if (hovered) {
-                hoveredStack = row.example();
+                hoveredStack = shown;
                 hoveredExtra = OddsList.tooltip(row, chance, selectedCount, selectedName == null ? "" : selectedName);
             }
             ItemStack example = row.example();
@@ -1166,17 +1275,15 @@ final class InfoPanel {
             cy += OddsList.ROW + 1;
         }
         if (odds.emptyRolls() > 0) {
-            cy = Gui.fineWrapped(g, font, Component.translatable("screen.justenoughstructures.empty_rolls",
-                    String.format(Locale.ROOT, "%.1f%%", 100f * odds.emptyRolls() / odds.rolls())), x + PAD, cy + 2, textWidth(), Gui.labelSoft());
+            cy = Gui.fineWrapped(g, font, OddsList.emptyRolls(odds), x + PAD, cy + 2, textWidth(), Gui.labelSoft());
         }
         if (odds.failedRolls() > 0) {
-            cy = Gui.fineWrapped(g, font, Component.translatable("screen.justenoughstructures.failed_rolls",
-                    String.format(Locale.ROOT, "%.1f%%", 100f * odds.failedRolls() / (odds.rolls() + odds.failedRolls()))),
-                    x + PAD, cy + 2, textWidth(), Gui.labelSoft());
+            cy = Gui.fineWrapped(g, font, OddsList.failedRolls(odds), x + PAD, cy + 2, textWidth(), Gui.labelSoft());
         }
         if (Gui.advanced()) {
-            cy = Gui.fineWrapped(g, font, Component.translatable("screen.justenoughstructures.odds_note", String.format(Locale.ROOT, "%,d", odds.rolls())),
-                    x + PAD, cy + 2, textWidth(), Gui.labelSoft());
+            Component note = odds.workedOut() ? Component.translatable("screen.justenoughstructures.odds_worked_out")
+                    : Component.translatable("screen.justenoughstructures.odds_note", String.format(Locale.ROOT, "%,d", odds.rolls()));
+            cy = Gui.fineWrapped(g, font, note, x + PAD, cy + 2, textWidth(), Gui.labelSoft());
         }
         return cy;
     }
@@ -1288,7 +1395,7 @@ final class InfoPanel {
                 }
                 hoveredText = lines;
                 if (count <= Highlight.MAX_BLOCKS) {
-                    hoveredBlocks = new Hovered("block:" + BuiltInRegistries.BLOCK.getKey(block), snapshot -> positionsOf(snapshot, block));
+                    hoveredBlocks = new Hovered("block:" + BuiltInRegistries.BLOCK.getKey(block), snapshot -> positionsOf(snapshot, block), true);
                 }
             }
             highlightRows.put("block:" + BuiltInRegistries.BLOCK.getKey(block), new int[]{x + (contentRight - x) / 2, cy + rowHeight / 2});
@@ -1301,7 +1408,7 @@ final class InfoPanel {
         return cy;
     }
 
-    /** Where every block of a kind is in a snapshot. */
+    /** Where every block of a kind is in a snapshot. Reads only the snapshot, so it can run on any thread. */
     static LongSet positionsOf(StructureSnapshot snapshot, Block block) {
         boolean[] matches = new boolean[snapshot.palette().size()];
         for (int i = 0; i < matches.length; i++) {

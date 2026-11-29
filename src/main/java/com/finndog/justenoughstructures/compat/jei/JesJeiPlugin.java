@@ -3,6 +3,7 @@ package com.finndog.justenoughstructures.compat.jei;
 import com.finndog.justenoughstructures.JesLog;
 import com.finndog.justenoughstructures.JustEnoughStructures;
 import com.finndog.justenoughstructures.client.ClientRequests;
+import com.finndog.justenoughstructures.client.ClientState;
 import com.finndog.justenoughstructures.client.ShownIndex;
 import com.finndog.justenoughstructures.client.screen.StructureNames;
 import com.finndog.justenoughstructures.compat.foundin.ChestLootTabs;
@@ -76,12 +77,20 @@ public final class JesJeiPlugin implements IModPlugin {
         if (!listening) {
             listening = true;
             ClientRequests.onEachIndex(JesJeiPlugin::show);
+            // A build that fails sends nothing more, so JEI takes the latest early index then.
+            ClientRequests.onIndexStopped(() -> {
+                LootIndex latest = ClientRequests.latestIndex();
+                if (latest != null) {
+                    show(latest);
+                }
+            });
             ClientRequests.onChestItems(JesJeiPlugin::showWaiting);
             ClientRequests.wantIndex();
             ChestLootTabs.onChange(JesJeiPlugin::showChosenTabs);
         }
         showChosenTabs();
-        if (!ClientRequests.serverSupported()) {
+        // Set to Command only, the tab is hidden and the index waits until the browser asks for it.
+        if (!ClientRequests.serverSupported() || ClientState.isCommandOnly()) {
             return;
         }
         // Asks the server for the index if nobody has yet; it arrives through the listener. The
@@ -166,8 +175,15 @@ public final class JesJeiPlugin implements IModPlugin {
                 .anyMatch(category -> category.getRecipeType().getUid().equals(FOUND_IN.getUid()));
     }
 
-    /** Shows an index's rows, unless they're the ones shown: JEI would keep the old ones, hidden, beside them. */
+    /**
+     * Shows an index's rows, unless they're the ones shown: JEI would keep the old ones, hidden, beside
+     * them. While the rest is built the server sends what it has so far now and then; JEI has the first
+     * of those and then waits for the finished one, as each set of rows it replaces stays hidden in it.
+     */
     private static void show(LootIndex index) {
+        if (INDEX.waitsForFinished(ClientRequests.indexEarly(), ClientRequests.indexFailed())) {
+            return;
+        }
         if (runtime != null && INDEX.isNew(index)) {
             replace(FoundInRecipe.fromIndex(index, StructureNames::structure));
             INDEX.showing(index);
@@ -190,6 +206,21 @@ public final class JesJeiPlugin implements IModPlugin {
         recipes.addRecipes(FOUND_IN, shown);
     }
 
+    /** Whether JEI shows the newest loot index the client has, finished. Test hook for the scripted scenarios. */
+    public static boolean showsLatestIndex() {
+        LootIndex latest = ClientRequests.latestIndex();
+        return latest != null && !ClientRequests.indexFilling() && latest.equals(INDEX.shown());
+    }
+
+    /** How many Found in structures rows JEI finds for a looked-up stack, by its own matching; -1 without JEI running. Test hook for the scripted scenarios. */
+    public static long foundInFor(ItemStack stack) {
+        if (runtime == null) {
+            return -1;
+        }
+        var focus = runtime.getJeiHelpers().getFocusFactory().createFocus(RecipeIngredientRole.OUTPUT, VanillaTypes.ITEM_STACK, stack);
+        return runtime.getRecipeManager().createRecipeLookup(FOUND_IN).limitFocus(List.of(focus)).get().filter(row -> !row.isWaiting()).count();
+    }
+
     /** Opens JEI on every way to get an item; false without JEI running. Test hook for the scripted scenarios. */
     public static boolean showRecipesFor(ItemStack stack) {
         if (runtime == null) {
@@ -204,7 +235,7 @@ public final class JesJeiPlugin implements IModPlugin {
         if (runtime == null) {
             return false;
         }
-        List<FoundInRecipe> matching = shown.stream().filter(r -> r.item().is(stack.getItem())).toList();
+        List<FoundInRecipe> matching = shown.stream().filter(r -> r.gives(stack)).toList();
         runtime.getRecipesGui().showRecipes(runtime.getRecipeManager().getRecipeCategory(FOUND_IN), matching,
                 List.of(runtime.getJeiHelpers().getFocusFactory().createFocus(RecipeIngredientRole.OUTPUT, VanillaTypes.ITEM_STACK, stack)));
         return true;

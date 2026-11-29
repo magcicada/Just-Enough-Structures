@@ -9,6 +9,8 @@ import com.finndog.justenoughstructures.SafeFiles;
 import com.finndog.justenoughstructures.Threads;
 import com.finndog.justenoughstructures.capture.StructureCapture;
 import com.finndog.justenoughstructures.loot.LootIndex;
+import com.finndog.justenoughstructures.loot.LootIntegrations;
+import com.finndog.justenoughstructures.loot.LootMath;
 import com.finndog.justenoughstructures.loot.LootOdds;
 import com.finndog.justenoughstructures.loot.LootRolls;
 import com.finndog.justenoughstructures.loot.StructureScan;
@@ -24,7 +26,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +36,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -68,8 +73,8 @@ import net.minecraft.server.packs.resources.ResourceManager;
  * structure used before, is rolled again.
  *
  * <p>It all runs on a separate thread and never holds up the server starting or players joining.
- * A dedicated server builds at once; singleplayer waits until someone asks. While a rebuild runs,
- * the old index stays in use.
+ * It builds as soon as the server has started, in singleplayer too, so it's as far on as it can be
+ * when recipe viewers load as the world is joined. While a rebuild runs, the old index stays in use.
  *
  * <p>With no old index, a build sends an early one first: every structure's template pools plus
  * the structures without pools, which is most of the loot. Players see progress for the rest and
@@ -79,6 +84,8 @@ public final class LootIndexStore {
     /** Bump when the saved format or what goes in it changes, so old files aren't read as new. */
     private static final String FORMAT = "7";
     private static final int KEPT_FILES = 4;
+    /** What a build cut short kept, beside the finished scans' ".bin" files. */
+    private static final String KEPT_SUFFIX = ".partial";
     // Loot modifiers are Forge's and NeoForge's, listed in forge/ or neoforge/ except on NeoForge from 26.1.
     private static final List<String> SOURCES = List.of(Folders.STRUCTURES, "worldgen/structure", "worldgen/template_pool",
             "worldgen/processor_list", "loot_modifiers");
@@ -90,12 +97,22 @@ public final class LootIndexStore {
     private static final int ROLLS = 500;
     /** The most of the server's time one table's rolls take. A table some mod makes slow to roll gets fewer. */
     private static final long TABLE_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+    /**
+     * How many times each table is rolled first. A table whose first rolls fit what it gives worked out
+     * ({@link LootMath#check}) has nothing changing it as it's rolled, so it's rolled no further: what it
+     * can give is read from it, and its chances are worked out. The rest are rolled {@link #ROLLS} times.
+     */
+    private static final int FIRST_ROLLS = 32;
 
     // The index captures every structure, so it runs on a separate thread and never holds up previews.
     private static final ExecutorService WORKER = Threads.single("Just Enough Structures loot index", Thread.MIN_PRIORITY);
+    // Kept odds are read on a thread of their own, so a build going on can't hold them up (OddsStore.refresh).
+    private static final ExecutorService ODDS = Threads.single("Just Enough Structures kept odds", Thread.MIN_PRIORITY);
     private static final AtomicInteger GENERATION = new AtomicInteger();
     // Players who've asked for the index. They're sent the new one whenever it changes.
     private static final Set<UUID> WAITING = ConcurrentHashMap.newKeySet();
+    /** Told once the next finished index is sent, or that it failed (/jes reload). Server thread only. */
+    private static final List<Consumer<Boolean>> WHEN_BUILT = new ArrayList<>();
 
     // Changed on the server thread only.
     private static StructureScan scan;
@@ -106,7 +123,9 @@ public final class LootIndexStore {
     private static boolean building;
     // Building failed, and won't be tried again until the next /reload.
     private static boolean broken;
-    private static boolean wanted;
+    // /jes reload's: what's saved for the setup the next refresh settles on is to be deleted, and the
+    // index built from nothing, even if a /reload's refresh takes over from the command's own.
+    private static boolean wipe;
     // The index players have is an early one, with more to come. Read on the index's thread too.
     private static volatile boolean partial;
     private static volatile long progressSaid;
@@ -149,20 +168,62 @@ public final class LootIndexStore {
 
     /** Called when the server has started and after /reload: checks whether the saved index still matches. */
     public static void refresh(MinecraftServer server) {
+        refresh(server, false);
+    }
+
+    /**
+     * With {@code fromNothing}, what's saved for the game as it's set up now, the scan and the kept
+     * chances, is deleted and not read: the index is built again. That holds for every refresh after
+     * until one has deleted them, so a /reload straight after doesn't read them back.
+     */
+    private static void refresh(MinecraftServer server, boolean fromNothing) {
         int generation = GENERATION.incrementAndGet();
+        wipe |= fromNothing;
+        boolean wiping = wipe;
         checking = true;
         building = false;
         broken = false;
         String known = scan == null ? null : fingerprint;
         StructureScan knownScan = scan;
         Path dir = folder();
+        // Read at once, not behind a build that's going on, so a player's odds aren't rolled again meanwhile.
+        CompletableFuture<Void> odds = CompletableFuture.runAsync(() -> OddsStore.refresh(server, () -> generation == GENERATION.get(), wiping), ODDS);
         inBackground(server, generation, () -> {
             long started = System.nanoTime();
             String current = fingerprintOf(server);
             if (generation != GENERATION.get()) {
                 return;
             }
-            StructureScan base = current == null ? null : current.equals(known) ? knownScan : read(dir, current);
+            // The kept odds are handed to the server thread before anything here is, as the index's rolls use them.
+            odds.exceptionally(e -> {
+                JesLog.warnOnce("kept-odds-read", "Couldn't read the kept loot odds, so they're rolled again when asked for", e);
+                return null;
+            }).join();
+            if (wiping) {
+                if (current != null) {
+                    // Here, on the index's thread, after anything it was saving, so nothing saves it again after.
+                    forgetSaved(dir, current);
+                }
+                server.execute(() -> {
+                    if (generation == GENERATION.get()) {
+                        wipe = false;
+                    }
+                });
+            }
+            StructureScan base = wiping || current == null ? null : current.equals(known) ? knownScan : read(dir, current);
+            // A build that was cut short, by quitting, a crash, a stop or a /reload, is gone on with from
+            // what it kept: its structures still to generate are among those to try again.
+            boolean goingOn = false;
+            if (base == null && current != null && !wiping) {
+                base = readKept(dir, current);
+                goingOn = base != null;
+            }
+            if (base != null) {
+                // Everyone is told the fingerprint before the update generates anything, which going on
+                // with a build cut short can take minutes to do, so saved list pictures and first views
+                // are used meanwhile, as they are while a build from nothing goes on.
+                server.execute(() -> handOver(server, generation, current));
+            }
             StructureScan updated = null;
             LootIndex updatedIndex = null;
             Map<ResourceLocation, String> unrolled = Map.of();
@@ -170,7 +231,12 @@ public final class LootIndexStore {
                 // Only structures placing patched templates, and those to retry, are generated
                 // again; what each table can give is read from the current loot tables.
                 try {
-                    updated = LootIndex.update(server, base, () -> generation != GENERATION.get() || !server.isRunning());
+                    IntConsumer progress = d -> {
+                    };
+                    if (goingOn) {
+                        progress = goOnFrom(server, generation, base);
+                    }
+                    updated = LootIndex.update(server, base, () -> generation != GENERATION.get() || !server.isRunning(), progress);
                     if (updated == null) {
                         return;
                     }
@@ -181,7 +247,7 @@ public final class LootIndexStore {
                     updated = LootIndex.rehashed(server, updated, hashes);
                     updatedIndex = LootIndex.of(server, updated, hashes);
                     unrolled = LootIndex.unrolled(updated, hashes);
-                    if (updated != base && current != null) {
+                    if ((updated != base || goingOn) && current != null) {
                         write(dir, current, updated);
                     }
                 } catch (RuntimeException | LinkageError | StackOverflowError e) {
@@ -202,9 +268,12 @@ public final class LootIndexStore {
                 if (generation != GENERATION.get()) {
                     return;
                 }
+                boolean handedOver = !checking;
                 checking = false;
                 fingerprint = current;
-                JesServer.fingerprintKnown(server, current);
+                if (!handedOver) {
+                    JesServer.fingerprintKnown(server, current);
+                }
                 if (ready != null) {
                     JesLog.debug("The loot index is up to date in {} ms, with {} loot tables to roll", millis, toRoll.size());
                     lastToRoll = Set.copyOf(toRoll.keySet());
@@ -212,17 +281,60 @@ public final class LootIndexStore {
                     return;
                 }
                 scan = null;
-                // Anyone who had the old one gets the new one, so rebuild for them too. They keep
-                // the old one until it's done.
-                if (server.isDedicatedServer() || wanted || !WAITING.isEmpty()) {
-                    build(server, generation);
-                } else {
-                    index = null;
-                    payload = null;
-                    partial = false;
-                }
+                // Built at once, in singleplayer too, so it's as far on as it can be when the world is
+                // joined and recipe viewers load. Anyone who had the old one keeps it until it's done.
+                build(server, generation);
             });
         });
+    }
+
+    /**
+     * Forgets the saved scans and what any build cut short kept, and builds the index from nothing, for
+     * /jes reload. Players keep the index they have until the new one is sent. Server thread only.
+     */
+    public static void rebuild(MinecraftServer server) {
+        scan = null;
+        refresh(server, true);
+    }
+
+    /** Deletes the scan saved under this fingerprint and what a build cut short kept, each on its own. */
+    private static void forgetSaved(Path dir, String key) {
+        for (Path file : List.of(dir.resolve(key + ".bin"), dir.resolve(key + KEPT_SUFFIX))) {
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException | RuntimeException e) {
+                JustEnoughStructures.LOGGER.warn("Couldn't delete the saved loot index {}, so a start before the new one is saved reads it: {}",
+                        file, e.toString());
+            }
+        }
+    }
+
+    /**
+     * Tells {@code done} once the next finished index is sent, or that building it failed. Server thread
+     * only. Forgotten when the server stops.
+     */
+    public static void whenBuilt(Consumer<Boolean> done) {
+        WHEN_BUILT.add(done);
+    }
+
+    private static void built(boolean ok) {
+        List<Consumer<Boolean>> waiting = new ArrayList<>(WHEN_BUILT);
+        WHEN_BUILT.clear();
+        waiting.forEach(done -> done.accept(ok));
+    }
+
+    /**
+     * Makes the fingerprint known while the index's thread goes on with a saved scan: the update that
+     * follows counts as building, so a player asking meanwhile doesn't start another build. Server thread only.
+     */
+    private static void handOver(MinecraftServer server, int generation, String current) {
+        if (generation != GENERATION.get() || !checking) {
+            return;
+        }
+        checking = false;
+        building = true;
+        fingerprint = current;
+        JesServer.fingerprintKnown(server, current);
     }
 
     /**
@@ -232,6 +344,15 @@ public final class LootIndexStore {
     public static void watchProgress(IntConsumer watcher) {
         progressWatcher = watcher != null ? watcher : d -> {
         };
+    }
+
+    /**
+     * Done once the index's thread has finished what it was given before this, such as saving a scan
+     * with its rolls, which comes after the index is sent. For tests that delete what was saved.
+     */
+    public static CompletableFuture<Void> workSoFarDone() {
+        return CompletableFuture.runAsync(() -> {
+        }, WORKER);
     }
 
     /** When the server stops: drops everything and stops any work in progress. */
@@ -245,14 +366,15 @@ public final class LootIndexStore {
         checking = false;
         building = false;
         broken = false;
-        wanted = false;
         partial = false;
+        wipe = false;
         // In singleplayer the next world's server starts in the same game, and a player asking it
         // before it has started a build of its own would be told how far this one got.
         done = 0;
         total = 0;
         chestItems = null;
         WAITING.clear();
+        WHEN_BUILT.clear();
     }
 
     /** When a player leaves: they're no longer sent the index. */
@@ -271,7 +393,6 @@ public final class LootIndexStore {
             }
             return;
         }
-        wanted = true;
         if (!checking && !building && !broken) {
             build(Players.server(player), GENERATION.get());
         }
@@ -304,13 +425,26 @@ public final class LootIndexStore {
             }
             AtomicInteger failed = new AtomicInteger();
             // This also captures every structure's first view along the way, which is saved for players.
+            // What it has done is kept as it goes, so a build cut short is gone on with at the next start.
             StructureScan scanned = LootIndex.scan(server, ids, d -> {
                         done = d;
                         sayProgress(server, generation);
                         progressWatcher.accept(d);
                     }, () -> generation != GENERATION.get() || !server.isRunning(), failed,
                     (id, firstView) -> SavedPreviews.offer(server, id, StructureCapture.defaultSeed(id), firstView),
-                    early -> publishEarly(server, generation, early, started));
+                    early -> {
+                        if (key != null) {
+                            keep(dir, key, early);
+                        }
+                        publishEarly(server, generation, early, started);
+                    },
+                    sofar -> {
+                        if (key != null) {
+                            keep(dir, key, sofar);
+                        }
+                        // What's been generated so far goes out too, so the browser and Found in fill in as it comes.
+                        publishEarly(server, generation, sofar, started);
+                    });
             if (scanned == null) {
                 JesLog.debug("Stopped building the loot index after {} of {} structures, as {}", done, ids.size(),
                         server.isRunning() ? "the server's data was reloaded" : "the server is stopping");
@@ -345,7 +479,7 @@ public final class LootIndexStore {
             return;
         }
         building = true;
-        SpareTime.add(server, new TableRolls(server, unrolled.keySet(), () -> generation != GENERATION.get() || !server.isRunning(), seen -> {
+        SpareTime.add(server, new TableRolls(server, unrolled.keySet(), read, () -> generation != GENERATION.get() || !server.isRunning(), seen -> {
             Map<ResourceLocation, StructureScan.Rolled> rolled = new TreeMap<>();
             Map<ResourceLocation, Set<ResourceLocation>> added = new TreeMap<>();
             seen.forEach((table, items) -> {
@@ -357,8 +491,9 @@ public final class LootIndexStore {
                 }
             });
             JesLog.debug("Rolling found items that reading doesn't show in {} loot tables {}", added.size(), added);
+            OddsStore.save(server);
             StructureScan withRolls = scanned.withRolled(rolled);
-            finish(server, withRolls, read.withItems(added));
+            finish(server, withRolls, read.withItems(added, LootIntegrations.read()));
             if (key != null) {
                 inBackground(server, generation, () -> write(dir, key, withRolls));
             }
@@ -371,6 +506,7 @@ public final class LootIndexStore {
         scan = done;
         index = finished;
         publish(server);
+        built(true);
     }
 
     /**
@@ -386,20 +522,50 @@ public final class LootIndexStore {
         private final BooleanSupplier stale;
         private final Consumer<Map<ResourceLocation, Set<ResourceLocation>>> done;
         private final Map<ResourceLocation, Set<ResourceLocation>> seen = new TreeMap<>();
+        /** The tables other mods' code changes as they're rolled, which are rolled in full. */
+        private final LootHooks.Found hooks;
+        /** What the index lists each table gives before these rolls. */
+        private final Map<ResourceLocation, Set<ResourceLocation>> read;
         private final long started = System.nanoTime();
+        private int stoppedEarly;
+        private int reused;
         private ResourceLocation table;
         private LootRolls.Roller roller;
+        /** Whether {@link #roller} is the table's first {@link #FIRST_ROLLS}. */
+        private boolean first;
         private long tableNanos;
         private long rollingNanos;
         private int rolls;
 
-        TableRolls(MinecraftServer server, Set<ResourceLocation> tables, BooleanSupplier stale,
+        TableRolls(MinecraftServer server, Set<ResourceLocation> tables, LootIndex read, BooleanSupplier stale,
                    Consumer<Map<ResourceLocation, Set<ResourceLocation>>> done) {
             this.server = server;
-            this.tables = List.copyOf(tables).iterator();
+            this.hooks = LootHooks.find(server);
+            this.read = read.itemsByTable();
+            // Tables Loot Integrations adds to go last, after the tables it rolls into them (givesOnlyListed).
+            List<ResourceLocation> ordered = new ArrayList<>(tables);
+            ordered.sort(Comparator.comparing(hooks::listed));
+            this.tables = ordered.iterator();
             this.count = tables.size();
             this.stale = stale;
             this.done = done;
+        }
+
+        /**
+         * Whether a table Loot Integrations adds to gave nothing in its first rolls that the index
+         * doesn't list already: what reading it shows, and what the tables Loot Integrations rolls into
+         * it give, including what their own rolls here found, like loot modifiers' items.
+         */
+        private boolean givesOnlyListed(ResourceLocation table, LootOdds odds) {
+            Set<ResourceLocation> listed = new HashSet<>(read.getOrDefault(table, Set.of()));
+            for (ResourceLocation source : hooks.integrations().sourcesOf(table)) {
+                for (ResourceLocation item : seen.getOrDefault(source, Set.of())) {
+                    if (!hooks.integrations().leftOut().contains(item)) {
+                        listed.add(item);
+                    }
+                }
+            }
+            return listed.containsAll(itemsOf(odds));
         }
 
         @Override
@@ -413,8 +579,12 @@ public final class LootIndexStore {
                 if (table == null) {
                     if (!tables.hasNext()) {
                         rollingNanos += System.nanoTime() - sliceStarted;
-                        JesLog.debug("Rolled {} loot tables {} times in all for the loot index, in {} ms of the server's time over {} ms",
-                                count, rolls, rollingNanos / 1_000_000L, (System.nanoTime() - started) / 1_000_000L);
+                        JesLog.debug("Rolled {} loot tables {} times in all for the loot index, in {} ms of the server's time over {} ms; "
+                                        + "{} stopped after their first {} rolls fit what they give, {} named by other mods' loot code{}, {} with what "
+                                        + "Loot Integrations adds listed; {} kept from an earlier start",
+                                count, rolls, rollingNanos / 1_000_000L, (System.nanoTime() - started) / 1_000_000L, stoppedEarly, FIRST_ROLLS,
+                                hooks.tables().size(), hooks.anyTable() ? ", which may change any table" : "",
+                                hooks.integrations().map().keySet().stream().filter(hooks::listed).count(), reused);
                         done.accept(seen);
                         return true;
                     }
@@ -427,8 +597,21 @@ public final class LootIndexStore {
                 boolean broke = false;
                 try {
                     if (roller == null) {
-                        // From the seed and in the level the odds are rolled with.
-                        roller = new LootRolls.Roller(LootRolls.level(server), table, ROLLS, table.hashCode());
+                        LootOdds kept = OddsStore.any(server, table);
+                        if (kept != null) {
+                            // Rolled before, as it is now, on an earlier start: those rolls are used again.
+                            reused++;
+                            seen.put(table, itemsOf(kept));
+                            if (OddsStore.forPlayers(server, table) != null) {
+                                JesServer.keepOdds(kept);
+                            }
+                            table = null;
+                            continue;
+                        }
+                        // From the seed and in the level the odds are rolled with. A table other mods' code
+                        // changes as it's rolled is rolled in full from the start.
+                        first = !hooks.touches(table);
+                        roller = new LootRolls.Roller(LootRolls.level(server), table, first ? FIRST_ROLLS : ROLLS, table.hashCode());
                     }
                     finished = roller.rollFor(Math.min(left, TABLE_NANOS - tableNanos));
                 } catch (RuntimeException | LinkageError | StackOverflowError e) {
@@ -439,15 +622,30 @@ public final class LootIndexStore {
                     broke = true;
                 }
                 tableNanos += System.nanoTime() - before;
+                if (first && finished && !broke) {
+                    if (hooks.listed(table) ? !givesOnlyListed(table, roller.odds()) : !LootMath.check(server, roller.odds()).fits()) {
+                        // Something may change the table as it's rolled: rolled in full, from the same
+                        // seed, so the first rolls are among them.
+                        roller = new LootRolls.Roller(LootRolls.level(server), table, ROLLS, table.hashCode());
+                        first = false;
+                        continue;
+                    }
+                    stoppedEarly++;
+                }
                 if (finished || tableNanos >= TABLE_NANOS) {
                     if (!broke) {
-                        Set<ResourceLocation> items = new TreeSet<>();
                         LootOdds odds = roller.odds();
-                        rolls += odds.rolls();
-                        for (LootOdds.Row row : odds.rows()) {
-                            items.add(BuiltInRegistries.ITEM.getKey(row.example().getItem()));
+                        // Where the rolls fit what the table gives, its chances are worked out from it, and
+                        // players get those without the table being rolled again for them. Not where an item
+                        // can come with enchantments or a potion: the odds roll more times, which lists more of those.
+                        LootMath.Checked checked = LootMath.check(server, odds);
+                        boolean forPlayers = checked.fits() && !checked.variants();
+                        if (forPlayers) {
+                            JesServer.keepOdds(checked.odds());
                         }
-                        seen.put(table, items);
+                        OddsStore.keep(server, forPlayers ? checked.odds() : odds, forPlayers);
+                        rolls += odds.rolls();
+                        seen.put(table, itemsOf(odds));
                     }
                     table = null;
                 }
@@ -455,6 +653,15 @@ public final class LootIndexStore {
             rollingNanos += System.nanoTime() - sliceStarted;
             return false;
         }
+    }
+
+    /** The items a table's odds list. */
+    private static Set<ResourceLocation> itemsOf(LootOdds odds) {
+        Set<ResourceLocation> items = new TreeSet<>();
+        for (LootOdds.Row row : odds.rows()) {
+            items.add(BuiltInRegistries.ITEM.getKey(row.example().getItem()));
+        }
+        return items;
     }
 
     /**
@@ -479,6 +686,7 @@ public final class LootIndexStore {
                         if (payload == null || partial) {
                             Players.forEachOnline(server, WAITING, LootIndexStore::tellProgress);
                         }
+                        built(false);
                     }
                 });
             }
@@ -486,9 +694,41 @@ public final class LootIndexStore {
     }
 
     /**
-     * Called once the quick part of a build is done. Players get the partial index instead of nothing
-     * until every structure has been generated, unless they already have a finished one. Called on
-     * the index's thread.
+     * For a start that goes on with a build cut short: players get what it kept as an early index, as
+     * the build had sent it, and are told how far it has got as the rest is generated. Hands back what
+     * counts those for {@link LootIndex#update}. Called on the index's thread.
+     */
+    private static IntConsumer goOnFrom(MinecraftServer server, int generation, StructureScan kept) {
+        int structures = server.registryAccess().registryOrThrow(Registries.STRUCTURE).size();
+        int left = LootIndex.toGenerateAgain(kept);
+        total = structures;
+        done = Math.max(0, structures - left);
+        if (chestItems == null) {
+            chestItems = LootIndex.chestItems(server);
+        }
+        LootIndex soon = LootIndex.of(server, kept);
+        server.execute(() -> {
+            if (generation != GENERATION.get() || (index != null && !partial)) {
+                return;
+            }
+            JesLog.debug("Going on with the loot index build that was cut short: {} of {} structures still to generate", left, structures);
+            index = soon;
+            partial = true;
+            send(server);
+            Players.forEachOnline(server, WAITING, LootIndexStore::tellProgress);
+        });
+        int from = done;
+        return d -> {
+            done = from + d;
+            sayProgress(server, generation);
+            progressWatcher.accept(done);
+        };
+    }
+
+    /**
+     * Called once the quick part of a build is done, and again about once a minute while structures are
+     * generated. Players get the partial index instead of nothing until every structure has been
+     * generated, unless they already have a finished one. Called on the index's thread.
      */
     private static void publishEarly(MinecraftServer server, int generation, StructureScan early, long started) {
         LootIndex soon = LootIndex.of(server, early);
@@ -559,6 +799,8 @@ public final class LootIndexStore {
             Codecs.writeIndexEarly(buf, early);
             // Then what structures place themselves, where clients from before it stop.
             Codecs.writeIndexPlaced(buf, shown.placedByStructure());
+            // Then the kinds of potion and book each table gives, where clients from before kinds stop.
+            Codecs.writeIndexKinds(buf, shown.kindsByTable());
         }));
     }
 
@@ -583,7 +825,13 @@ public final class LootIndexStore {
                 items.put(table, found);
             }
         });
-        return new LootIndex(tables, items, placed);
+        Map<ResourceLocation, Map<ResourceLocation, Set<String>>> kinds = new TreeMap<>();
+        full.kindsByTable().forEach((table, given) -> {
+            if (stillUsed.contains(table)) {
+                kinds.put(table, given);
+            }
+        });
+        return new LootIndex(tables, items, placed, kinds);
     }
 
     /**
@@ -661,7 +909,31 @@ public final class LootIndexStore {
 
     /** Returns the scan saved under this fingerprint, or null if there's none or it can't be read. */
     public static StructureScan read(Path dir, String key) {
-        Path file = dir.resolve(key + ".bin");
+        return readFile(dir.resolve(key + ".bin"));
+    }
+
+    /**
+     * What a build cut short under this fingerprint kept (see {@link #keep}), or null. Kept apart from the
+     * finished scan, under {@link #KEPT_SUFFIX}, so that only a start that finds no finished one goes on
+     * with it, and versions from before don't read it.
+     */
+    static StructureScan readKept(Path dir, String key) {
+        return readFile(dir.resolve(key + KEPT_SUFFIX));
+    }
+
+    /** Keeps what a build has done so far under this fingerprint, until the finished scan is saved. */
+    private static void keep(Path dir, String key, StructureScan sofar) {
+        try {
+            Files.createDirectories(dir);
+            Path file = dir.resolve(key + KEPT_SUFFIX);
+            SafeFiles.write(file, Blobs.deflate(Blobs.toBytes(RegistryAccess.EMPTY, buf -> Codecs.writeScan(buf, sofar))));
+            CacheFiles.keepNewest(dir, p -> p.toString().endsWith(KEPT_SUFFIX), 2, file);
+        } catch (IOException | RuntimeException e) {
+            JesLog.debug("Couldn't keep the loot index build so far in {}", dir, e);
+        }
+    }
+
+    private static StructureScan readFile(Path file) {
         if (!Files.exists(file)) {
             return null;
         }
@@ -675,13 +947,17 @@ public final class LootIndexStore {
         }
     }
 
-    /** Saves the scan under this fingerprint, keeping the few most recently used others. */
+    /**
+     * Saves the scan under this fingerprint, keeping the few most recently used others. What a build cut
+     * short kept under it is no longer needed.
+     */
     public static void write(Path dir, String key, StructureScan saved) {
         try {
             Files.createDirectories(dir);
             Path file = dir.resolve(key + ".bin");
             SafeFiles.write(file, Blobs.deflate(Blobs.toBytes(RegistryAccess.EMPTY, buf -> Codecs.writeScan(buf, saved))));
             CacheFiles.keepNewest(dir, p -> p.toString().endsWith(".bin"), KEPT_FILES, file);
+            Files.deleteIfExists(dir.resolve(key + KEPT_SUFFIX));
         } catch (IOException | RuntimeException e) {
             JesLog.debug("Couldn't save the loot index to {}", dir, e);
         }

@@ -1,6 +1,7 @@
 package com.finndog.justenoughstructures.client;
 
 import com.finndog.justenoughstructures.JesLog;
+import com.finndog.justenoughstructures.JustEnoughStructures;
 import com.finndog.justenoughstructures.Players;
 import com.finndog.justenoughstructures.capture.CaptureResult;
 import com.finndog.justenoughstructures.capture.StructureCapture;
@@ -36,9 +37,6 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
-//? if emi {
-import com.finndog.justenoughstructures.JustEnoughStructures;
-//?}
 
 /**
  * Client side of the protocol: sends requests and returns futures that complete when the reply
@@ -68,12 +66,20 @@ public final class ClientRequests {
     private static final Map<Integer, Transfer> TRANSFERS = new HashMap<>();
     private static final List<Consumer<LootIndex>> INDEX_LISTENERS = new ArrayList<>();
     private static final List<Runnable> STOPPED_LISTENERS = new ArrayList<>();
+    private static final List<Runnable> RESET_LISTENERS = new ArrayList<>();
     private static CompletableFuture<LootIndex> index;
     private static int indexDone;
     private static int indexTotal;
     // The server's index build failed, so nothing more comes until it reloads.
     private static boolean indexFailed;
     private static long lastIndexPoll;
+    // Whether the server has been asked for the index on this connection. Read by the scripted scenarios.
+    private static boolean indexAsked;
+    // Whether the latest index is an early one, with the finished one to follow. Read from recipe viewers' threads too.
+    private static volatile boolean indexEarly;
+    // The first index received on this connection, and whether it was early. Read by the scripted scenarios.
+    private static volatile LootIndex firstIndex;
+    private static volatile boolean firstIndexEarly;
     // What the server's chest loot can give, sent with the index's progress. Read from recipe viewers' threads too.
     private static volatile Set<ResourceLocation> chestItems = Set.of();
     private static final List<Runnable> CHEST_ITEMS_LISTENERS = new ArrayList<>();
@@ -108,8 +114,46 @@ public final class ClientRequests {
         return sender != null && !serverSupported() && sender.sendable().stream().anyMatch(JesNetwork::isJesChannel);
     }
 
+    /** The connection what's kept here is for, or null after a reset. Client thread only. */
+    private static ClientPacketListener keptFor;
+    /** Whether the loaders' disconnect hooks are kept from JES, as another mod's failing listener can. Test hook. */
+    private static volatile boolean missDisconnects;
+
+    /** Keeps the loaders' disconnect hooks from JES, or lets them through again. Test hook. */
+    public static void missDisconnects(boolean miss) {
+        missDisconnects = miss;
+    }
+
+    /** Whether the client tick's check of the connection is left out, so only the hook can reset. Test hook. */
+    private static volatile boolean missConnectionChanges;
+
+    /** Leaves out the client tick's check of the connection, or puts it back. Test hook. */
+    public static void missConnectionChanges(boolean miss) {
+        missConnectionChanges = miss;
+    }
+
+    // Set when a server is left off the client's thread, and acted on by the next client tick.
+    private static volatile boolean leftServer;
+
+    /**
+     * The loaders' hook for leaving a server, on any thread. On Fabric it comes on the connection's own
+     * thread, and a task queued from there for the client's thread can be dropped by the game as it
+     * clears the world, so the next client tick forgets what was kept instead.
+     */
+    public static void disconnected() {
+        if (missDisconnects) {
+            return;
+        }
+        if (Minecraft.getInstance().isSameThread()) {
+            reset();
+        } else {
+            leftServer = true;
+        }
+    }
+
     /** Forgets everything tied to the current connection. */
     public static void reset() {
+        keptFor = null;
         catalog = null;
         structureTags = null;
         StructureNames.useGiven(null);
@@ -133,6 +177,10 @@ public final class ClientRequests {
         indexDone = 0;
         indexTotal = 0;
         indexFailed = false;
+        indexAsked = false;
+        indexEarly = false;
+        firstIndex = null;
+        firstIndexEarly = false;
         chestItems = Set.of();
         FoundIn.clear();
         locatePermission = 2;
@@ -147,6 +195,16 @@ public final class ClientRequests {
         }
         tools = null;
         lastTools = null;
+        RESET_LISTENERS.forEach(Runnable::run);
+    }
+
+    /**
+     * Runs {@code listener} each time what's tied to the connection is forgotten, as on leaving a world,
+     * so a viewer can drop what it shows from it. Not in a game test: this class needs the client, which
+     * the game test server hasn't.
+     */
+    public static void onReset(Runnable listener) {
+        RESET_LISTENERS.add(listener);
     }
 
     // ------------------------------------------------------------------ Pack tools
@@ -390,12 +448,19 @@ public final class ClientRequests {
         return Minecraft.getInstance().isSameThread() ? ARRIVAL.now() : ARRIVAL.await(millis);
     }
 
-    /**
-     * For a recipe viewer that must reload to show a new index; see {@link IndexArrival#finishedWait}.
-     * Always 0 with a server too old to mark early indexes.
-     */
-    public static long finishedIndexWait(long quiet) {
-        return ARRIVAL.finishedWait(quiet);
+    /** Whether the latest index is an early one, with the finished one still to come. False with a server too old to say. */
+    public static boolean indexEarly() {
+        return indexEarly;
+    }
+
+    /** The first loot index received since joining, or null. Test hook for the scripted scenarios. */
+    public static LootIndex firstIndex() {
+        return firstIndex;
+    }
+
+    /** Whether the first loot index received since joining was an early one, sent before the server rolled any table. Test hook for the scripted scenarios. */
+    public static boolean firstIndexEarly() {
+        return firstIndexEarly;
     }
 
     /** How much of the index is built, from 0 to 1, or -1 before the server has said. */
@@ -455,6 +520,23 @@ public final class ClientRequests {
     }
 
     public static void tick() {
+        // A server left, as the hook said off this thread, or as the game's connection being another
+        // says when the hook didn't reach JES.
+        ClientPacketListener now = Minecraft.getInstance().getConnection();
+        boolean left = leftServer;
+        leftServer = false;
+        if (left || !missConnectionChanges && keptFor != null && now != keptFor) {
+            if (!left) {
+                JesLog.debug("The game's connection changed without JES hearing that the server was left, so what was kept for it is forgotten now");
+            }
+            // On a tick, where a throw would stop the game, not in a task as the hook was.
+            try {
+                reset();
+            } catch (RuntimeException | LinkageError | StackOverflowError e) {
+                JustEnoughStructures.LOGGER.error("Couldn't forget what was kept for the server left", e);
+            }
+        }
+        keptFor = now;
         askIfWanted();
         if (index != null && !index.isDone() && System.currentTimeMillis() - lastIndexPoll > 1500) {
             pollIndex();
@@ -469,6 +551,10 @@ public final class ClientRequests {
      * after EMI has passed JES, so each tick only catches what these missed. Client thread only.
      */
     public static void askIfWanted() {
+        // Set to Command only, nothing is asked for until the browser opens, which asks for itself.
+        if (ClientState.isCommandOnly()) {
+            return;
+        }
         if (!viewersLookedFor) {
             viewersLookedFor = true;
             indexWanted |= loadsWithTheIndex();
@@ -503,6 +589,7 @@ public final class ClientRequests {
 
     private static void pollIndex() {
         lastIndexPoll = System.currentTimeMillis();
+        indexAsked = true;
         send(JesNetwork.REQUEST_INDEX, buf -> {
         });
     }
@@ -526,6 +613,14 @@ public final class ClientRequests {
         if (itemsChanged) {
             CHEST_ITEMS_LISTENERS.forEach(Runnable::run);
         }
+    }
+
+    /**
+     * Whether the client has asked the server for the loot index since joining it, by anything: a
+     * recipe viewer, the browser or Pack tools. Test hook for the scripted scenarios.
+     */
+    public static boolean indexAsked() {
+        return indexAsked;
     }
 
     /** Fetches the structure list again when it's next wanted. Test hook for the scripted scenarios. */
@@ -644,6 +739,7 @@ public final class ClientRequests {
      * hundred tables at once, so only {@link #ODDS_IN_FLIGHT} are requested at a time and the rest queue.
      */
     private static CompletableFuture<LootOdds> requestOdds(ResourceLocation table) {
+        JesLog.debug("Asking the server for the odds of {}", table);
         CompletableFuture<LootOdds> future = new CompletableFuture<>();
         ODDS_WAITING.add(Map.entry(table, future));
         sendWaitingOdds();
@@ -705,14 +801,20 @@ public final class ClientRequests {
             LootIndex read = Codecs.readIndex(buf);
             // Newer servers mark an early index, with the finished one to follow.
             boolean early = Codecs.readIndexEarly(buf);
-            // Then what structures place themselves. Older servers send none.
-            LootIndex built = new LootIndex(read.tablesByStructure(), read.itemsByTable(), Codecs.readIndexPlaced(buf));
+            // Then what structures place themselves, and the kinds of potion and book each table gives. Older servers send none.
+            Map<ResourceLocation, Set<ResourceLocation>> placed = Codecs.readIndexPlaced(buf);
+            LootIndex built = new LootIndex(read.tablesByStructure(), read.itemsByTable(), placed, Codecs.readIndexKinds(buf));
             JesLog.debug("The loot index came with {} structures{}", built.tablesByStructure().size(), early ? ", an early one" : "");
             // Progress so far described the build of this index, so reset it.
             indexDone = 0;
             indexTotal = 0;
             indexFailed = false;
-            ARRIVAL.arrived(built, early);
+            indexEarly = early;
+            if (firstIndex == null) {
+                firstIndex = built;
+                firstIndexEarly = early;
+            }
+            ARRIVAL.arrived(built);
             FoundIn.rebuild(built);
             // The server sends a new one when it changes, after a /reload for instance.
             if (index == null || index.isDone()) {
@@ -853,6 +955,7 @@ public final class ClientRequests {
             return;
         }
         reloads++;
+        JesLog.debug("The server reloaded, so the {} loot tables' odds kept here are asked for again when wanted", ODDS_BY_TABLE.size());
         if (catalog != null && catalog.isDone()) {
             catalog = null;
         }
@@ -880,6 +983,7 @@ public final class ClientRequests {
     }
 
     public static void onOdds(int requestId, LootOdds odds) {
+        JesLog.debug("The server sent the odds of {}: {} rows from {} rolls", odds.tableId(), odds.rows().size(), odds.rolls());
         answer(ODDS, requestId, odds);
         sendWaitingOdds();
     }

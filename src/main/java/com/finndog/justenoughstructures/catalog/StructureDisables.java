@@ -57,6 +57,12 @@ final class StructureDisables {
         return null;
     }
 
+    /** Whether Moog's Structure Lib's Replace Vanilla setting puts another structure in this one's place. */
+    static boolean replacedByMsl(ResourceLocation id) {
+        Availability msl = moogs(id);
+        return msl != null && msl.reason() == Availability.Reason.REPLACED;
+    }
+
     private static Availability moogs(ResourceLocation id) {
         try {
             Class<?> config = Class.forName("com.finndog.moogs_structures.config.MslConfig");
@@ -65,9 +71,8 @@ final class StructureDisables {
                 return new Availability(Availability.Reason.TURNED_OFF, "moogs_structures", null);
             }
             Class<?> manager = Class.forName("com.finndog.moogs_structures.config.ReplaceVanillaManager");
-            Optional<?> replacement = (Optional<?>) manager.getMethod("getActiveReplacement", ResourceLocation.class).invoke(null, id);
-            if (replacement.isPresent()) {
-                Object r = replacement.get();
+            Object r = activeReplacement(manager, id);
+            if (r != null) {
                 Method mod = r.getClass().getMethod("modid");
                 Method by = r.getClass().getMethod("replacementStructure");
                 return new Availability(Availability.Reason.REPLACED, (String) mod.invoke(r), (ResourceLocation) by.invoke(r));
@@ -75,9 +80,25 @@ final class StructureDisables {
         } catch (ClassNotFoundException e) {
             return null;
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            JesLog.warnOnce("msl-disables", "Couldn't read what Moog's Structure Lib turns off or replaces, so the browser won't say: {}", e.toString());
             JesLog.debug("Couldn't read what Moog's Structure Lib turns off", e);
         }
         return null;
+    }
+
+    /**
+     * What Moog's Structure Lib puts in this structure's place, or null for nothing. From MSL 4 it lists
+     * every active replacement, in a fixed order, and the first is the one shown; before that it gave
+     * at most one.
+     */
+    private static Object activeReplacement(Class<?> manager, ResourceLocation id) throws ReflectiveOperationException {
+        try {
+            List<?> active = (List<?>) manager.getMethod("getActiveReplacements", ResourceLocation.class).invoke(null, id);
+            return active.isEmpty() ? null : active.get(0);
+        } catch (NoSuchMethodException beforeMsl4) {
+            Optional<?> active = (Optional<?>) manager.getMethod("getActiveReplacement", ResourceLocation.class).invoke(null, id);
+            return active.orElse(null);
+        }
     }
 
     private static boolean on(Yung yung) {
@@ -94,6 +115,8 @@ final class StructureDisables {
         } catch (ClassNotFoundException e) {
             return false;
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            JesLog.warnOnce("yung-disables:" + yung.modId(), "Couldn't read {}'s setting for replacing vanilla structures, so the browser won't say: {}",
+                    yung.modId(), e.toString());
             JesLog.debug("Couldn't read {}'s setting for turning off vanilla structures", yung.modId(), e);
             return false;
         }

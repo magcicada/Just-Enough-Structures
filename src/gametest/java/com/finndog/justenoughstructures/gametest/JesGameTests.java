@@ -277,8 +277,169 @@ public final class JesGameTests {
     }
 
     @GameTest(template = EMPTY_STRUCTURE)
+    public void workedOutChancesMatchRolls(GameTestHelper helper) {
+        LootMathTests.workedOutChancesMatchRolls(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void workedOutOddsReplaceRolledOnesOnlyWhenTheyFit(GameTestHelper helper) {
+        LootMathTests.workedOutOddsReplaceRolledOnesOnlyWhenTheyFit(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void lootHooksFoundInModsLists(GameTestHelper helper) {
+        LootMathTests.lootHooksFoundInModsLists(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void modifierConditionsReadForChests(GameTestHelper helper) {
+        LootModifiersTests.modifierConditionsReadForChests(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void loadedModifiersListed(GameTestHelper helper) {
+        LootModifiersTests.loadedModifiersListed(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void addTableWorkedOut(GameTestHelper helper) {
+        LootModifiersTests.addTableWorkedOut(helper);
+    }
+
+    // Holds a loot index build and reloads the server's data, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "kept_odds_build", timeoutTicks = 1200)
+    public void keptOddsReadyWhileABuildGoesOn(GameTestHelper helper) {
+        KeptOddsTests.keptOddsReadyWhileABuildGoesOn(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE, timeoutTicks = 400)
+    public void keptOddsAnswerWithoutRolling(GameTestHelper helper) {
+        KeptOddsTests.keptOddsAnswerWithoutRolling(helper);
+    }
+
+    // A batch of its own: on Fabric it renumbers two items for a moment, which no other test should see.
+    // It waits for the loot index, so it has as long as the tests that build the index.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "kept_odds_file", timeoutTicks = 6000)
+    public void keptOddsReadBackInAnotherWorld(GameTestHelper helper) {
+        KeptOddsTests.keptOddsReadBackInAnotherWorld(helper);
+    }
+
+    // Builds the loot index again from nothing, so it runs on its own, with as long as the tests that build the index.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "reload_command_loot", timeoutTicks = 6000)
+    public void reloadLootCommandBuildsTheLootIndexAgain(GameTestHelper helper) {
+        ReloadCommandTests.reloadCommandBuildsTheLootIndexAgain(helper, false, false);
+    }
+
+    // Reloads the server's datapacks, edits a table and builds the loot index again from nothing, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "reload_command_after_reload", timeoutTicks = 6000)
+    public void reloadCommandRightAfterAReloadKeepsOtherSetups(GameTestHelper helper) {
+        ReloadCommandTests.reloadCommandRightAfterAReloadKeepsOtherSetups(helper);
+    }
+
+    // Builds the loot index again from nothing, with a reload straight after, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "reload_command_then_reload", timeoutTicks = 6000)
+    public void reloadCommandBuildsFromNothingThoughAReloadFollows(GameTestHelper helper) {
+        ReloadCommandTests.reloadCommandBuildsFromNothingThoughAReloadFollows(helper);
+    }
+
+    // Reads other settings and builds the loot index again from nothing, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "reload_command_settings", timeoutTicks = 6000)
+    public void reloadCommandReadsTheSettingsAgain(GameTestHelper helper) {
+        ReloadCommandTests.reloadCommandReadsTheSettingsAgain(helper);
+    }
+
+    // Reads other settings, and builds the loot index again if it doesn't refuse, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "reload_command_containers", timeoutTicks = 6000)
+    public void reloadCommandWaitsForAHandEditedContainerChange(GameTestHelper helper) {
+        ReloadCommandTests.reloadCommandWaitsForAHandEditedContainerChange(helper);
+    }
+
+    // Reloads the server's datapacks in a task, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "reload_in_a_task", timeoutTicks = 1200)
+    public void aReloadRunInATaskIsHandledOnceByItsHook(GameTestHelper helper) {
+        KeptOddsTests.aReloadRunInATaskIsHandledOnceByItsHook(helper);
+    }
+
+    // The same with the folder the loot index is saved in made read-only, so nothing in it can be deleted.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "reload_command_unwritable", timeoutTicks = 6000)
+    public void reloadLootCommandBuildsAgainWhenFilesCantBeDeleted(GameTestHelper helper) {
+        ReloadCommandTests.reloadCommandBuildsTheLootIndexAgain(helper, false, true);
+    }
+
+    // Marks a Pack tools change as waiting and then clears what's waiting, as a /reload does, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "reload_command_waiting")
+    public void reloadCommandWaitsForPackToolsChanges(GameTestHelper helper) {
+        ReloadCommandTests.reloadCommandWaitsForPackToolsChanges(helper);
+    }
+
+    // The same, forgetting the saved first views as well.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "reload_command_all", timeoutTicks = 6000)
+    public void reloadCommandBuildsEverythingAgain(GameTestHelper helper) {
+        ReloadCommandTests.reloadCommandBuildsTheLootIndexAgain(helper, true, false);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void reloadCommandIsForPackToolsUsers(GameTestHelper helper) {
+        ReloadCommandTests.reloadCommandIsForPackToolsUsers(helper);
+    }
+
+    // Reloads the server's datapacks and stops and starts JES, so it runs on its own. It waits for the
+    // loot index twice, so it has as long as the tests that build the index.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "edited_table_reload", timeoutTicks = 6000)
+    public void editedStructureTableHasItsNewItemsAfterReload(GameTestHelper helper) {
+        KeptOddsTests.editedStructureTableHasItsNewItemsAfterReload(helper);
+    }
+
+    // Reloads the server's datapacks twice, one with JES's hook kept from it, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "kept_odds_missed_reload", timeoutTicks = 1200)
+    public void aReloadThatMissesJesIsCaughtUpWith(GameTestHelper helper) {
+        KeptOddsTests.aReloadThatMissesJesIsCaughtUpWith(helper);
+    }
+
+    // Reloads the server's datapacks twice, so it runs on its own rather than alongside other tests.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "kept_odds_reload", timeoutTicks = 1200)
+    public void keptOddsOfAnEditedTableAreNotAnswered(GameTestHelper helper) {
+        KeptOddsTests.keptOddsOfAnEditedTableAreNotAnswered(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
     public void rareLootIsNeverShownAsNothing(GameTestHelper helper) {
         ChanceTextTests.rareLootIsNeverShownAsNothing(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void workedOutRareLootIsNeverShownAsNothing(GameTestHelper helper) {
+        ChanceTextTests.workedOutRareLootIsNeverShownAsNothing(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void combinedRowsShowEachKind(GameTestHelper helper) {
+        KindTests.combinedRowsShowEachKind(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void kindsTravelWithOdds(GameTestHelper helper) {
+        KindTests.kindsTravelWithOdds(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void workedOutKindsKeepTheirShare(GameTestHelper helper) {
+        KindTests.workedOutKindsKeepTheirShare(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void indexKnowsPotionsAndNamedBooks(GameTestHelper helper) {
+        KindTests.indexKnowsPotionsAndNamedBooks(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void removedItemsLeaveLoot(GameTestHelper helper) {
+        RemovedItemsTests.removedItemsLeaveLoot(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void listsWhatLootIntegrationsAdds(GameTestHelper helper) {
+        LootIntegrationsTests.listsWhatLootIntegrationsAdds(helper);
     }
 
     @GameTest(template = EMPTY_STRUCTURE)
@@ -299,6 +460,11 @@ public final class JesGameTests {
     @GameTest(template = EMPTY_STRUCTURE)
     public void everyKeyInTheCodeIsInTheLangFile(GameTestHelper helper) {
         LangFileTests.everyKeyInTheCodeIsInTheLangFile(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void flyHintSaysHowToStopFirst(GameTestHelper helper) {
+        LangFileTests.flyHintSaysHowToStopFirst(helper);
     }
 
     @GameTest(template = EMPTY_STRUCTURE)
@@ -526,6 +692,21 @@ public final class JesGameTests {
     }
 
     @GameTest(template = EMPTY_STRUCTURE)
+    public void entryKindKeepsItsConditions(GameTestHelper helper) {
+        OverrideTests.entryKindKeepsItsConditions(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void groupFunctionsRunOnlyFrom26_3(GameTestHelper helper) {
+        OverrideTests.groupFunctionsRunOnlyFrom26_3(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void editorOffersFunctionsWhereTheGameRunsThem(GameTestHelper helper) {
+        OverrideTests.editorOffersFunctionsWhereTheGameRunsThem(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
     public void indexReadsTagsAndTablesInTables(GameTestHelper helper) {
         OverrideTests.indexReadsTagsAndTablesInTables(helper);
     }
@@ -653,6 +834,11 @@ public final class JesGameTests {
     }
 
     @GameTest(template = EMPTY_STRUCTURE)
+    public void failuresPlayersNoticeReachTheGameLog(GameTestHelper helper) {
+        GameLogTests.failuresPlayersNoticeReachTheGameLog(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
     public void chestLootSettingSurvivesARestart(GameTestHelper helper) {
         ChestLootTabsTests.chestLootSettingSurvivesARestart(helper);
     }
@@ -665,6 +851,16 @@ public final class JesGameTests {
     @GameTest(template = EMPTY_STRUCTURE)
     public void chestLootSettingTellsTheViewers(GameTestHelper helper) {
         ChestLootTabsTests.chestLootSettingTellsTheViewers(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void commandOnlySurvivesARestart(GameTestHelper helper) {
+        ChestLootTabsTests.commandOnlySurvivesARestart(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void commandOnlyLeavesTheViewersAlone(GameTestHelper helper) {
+        ChestLootTabsTests.commandOnlyLeavesTheViewersAlone(helper);
     }
 
     @GameTest(template = EMPTY_STRUCTURE)
@@ -915,6 +1111,16 @@ public final class JesGameTests {
     }
 
     @GameTest(template = EMPTY_STRUCTURE)
+    public void locatesWaitBelowOperatorLevel(GameTestHelper helper) {
+        MessageTests.locatesWaitBelowOperatorLevel(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void locateWaitReadsWithoutItsLangLine(GameTestHelper helper) {
+        MessageTests.locateWaitReadsWithoutItsLangLine(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
     public void openBrowserReadsBack(GameTestHelper helper) {
         MessageTests.openBrowserReadsBack(helper);
     }
@@ -930,8 +1136,13 @@ public final class JesGameTests {
     }
 
     @GameTest(template = EMPTY_STRUCTURE)
-    public void earlyIndexWaitsForTheFinishedOne(GameTestHelper helper) {
-        IndexArrivalTests.earlyIndexWaitsForTheFinishedOne(helper);
+    public void viewersWaitForTheFinishedIndex(GameTestHelper helper) {
+        IndexArrivalTests.viewersWaitForTheFinishedIndex(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void earlyIndexIsHandedOverAtOnce(GameTestHelper helper) {
+        IndexArrivalTests.earlyIndexIsHandedOverAtOnce(helper);
     }
 
     @GameTest(template = EMPTY_STRUCTURE)
@@ -947,6 +1158,11 @@ public final class JesGameTests {
     @GameTest(template = EMPTY_STRUCTURE, timeoutTicks = 800)
     public void previewsLeaveTheRealWorldAlone(GameTestHelper helper) {
         RealWorldTests.previewsLeaveTheRealWorldAlone(helper);
+    }
+
+    @GameTest(template = EMPTY_STRUCTURE)
+    public void capturesGetTheSandboxsGenerator(GameTestHelper helper) {
+        RealWorldTests.capturesGetTheSandboxsGenerator(helper);
     }
 
     @GameTest(template = EMPTY_STRUCTURE)
@@ -1051,6 +1267,18 @@ public final class JesGameTests {
         IndexStoreTests.indexIsHandedOutEarlyThenFinished(helper);
     }
 
+    // Holds two loot index builds, one cut short and the start after it, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "loot_index_going_on", timeoutTicks = 2400)
+    public void fingerprintIsKnownWhileACutShortBuildGoesOn(GameTestHelper helper) {
+        IndexStoreTests.fingerprintIsKnownWhileACutShortBuildGoesOn(helper);
+    }
+
+    // Builds the whole loot index twice, cutting the second short, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "loot_index_resume", timeoutTicks = 12000)
+    public void aCutShortBuildIsKept(GameTestHelper helper) {
+        IndexStoreTests.aCutShortBuildIsKept(helper);
+    }
+
     // Builds the whole loot index, then stops it and starts it again as opening another world does, so it runs on its own.
     @GameTest(template = EMPTY_STRUCTURE, batch = "loot_index_switch", timeoutTicks = 6000)
     public void progressFromTheLastWorldIsForgotten(GameTestHelper helper) {
@@ -1061,6 +1289,24 @@ public final class JesGameTests {
     @GameTest(template = EMPTY_STRUCTURE, batch = "loot_index_broken", timeoutTicks = 6000)
     public void aFailedBuildSaysSo(GameTestHelper helper) {
         IndexStoreTests.aFailedBuildSaysSo(helper);
+    }
+
+    // Generates every vanilla structure without pools, up to 16 layouts each, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "known_loot", timeoutTicks = 3000)
+    public void knownLootIsWhatGeneratingFinds(GameTestHelper helper) {
+        ScanTests.knownLootIsWhatGeneratingFinds(helper);
+    }
+
+    // Builds the whole loot index, sending it after every structure, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "loot_index_filling", timeoutTicks = 6000)
+    public void indexFillsInAsItsBuilt(GameTestHelper helper) {
+        IndexStoreTests.indexFillsInAsItsBuilt(helper);
+    }
+
+    // Starts building the whole loot index with nobody asking, so it runs on its own.
+    @GameTest(template = EMPTY_STRUCTURE, batch = "loot_index_unasked", timeoutTicks = 3000)
+    public void indexIsBuiltWithoutBeingAsked(GameTestHelper helper) {
+        IndexStoreTests.indexIsBuiltWithoutBeingAsked(helper);
     }
 
     // Builds the whole loot index, then reads it back as the next start does, so it runs on its own.

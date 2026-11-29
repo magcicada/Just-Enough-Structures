@@ -1,6 +1,5 @@
 package com.finndog.justenoughstructures.loot;
 
-import com.finndog.justenoughstructures.Ids;
 import com.finndog.justenoughstructures.JesLog;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -15,21 +14,11 @@ import net.minecraft.util.RandomSource;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.enchantment.EnchantmentHelper;
 //? if >=1.21 {
-/*import it.unimi.dsi.fastutil.objects.Object2IntMap;
-import net.minecraft.core.Holder;
-import net.minecraft.core.component.DataComponents;
+/*import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.world.item.alchemy.PotionContents;
-import net.minecraft.world.item.enchantment.Enchantment;
-*///?} else {
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.world.item.alchemy.Potion;
-import net.minecraft.world.item.alchemy.PotionUtils;
-import net.minecraft.world.item.alchemy.Potions;
-//?}
+*///?}
 //? if >=26.3 {
 /*import net.minecraft.world.level.saveddata.maps.MapId;
 *///?} else {
@@ -43,11 +32,17 @@ import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
  * Rolls loot tables with the game's loot code, so functions and conditions added by any mod run as
  * they do in a real chest. The rolls have no origin, player or entity, though, so anything that reads
  * one comes out differently (see chestParams). An exploration map is the exception (see blankMap).
- * Rolls for players and the loot index are made in the same level (see level).
+ * Rolls for players and the loot index are made in the same level (see level). Items another mod
+ * takes out of every chest are left out, as a real chest is left without them ({@link RemovedItems}).
  */
 public final class LootRolls {
     /** Set while this thread rolls a table for JES. */
     private static final ThreadLocal<Boolean> ROLLING = ThreadLocal.withInitial(() -> false);
+    /**
+     * Set while this thread rolls a table many times over to count what it gives: the odds and the
+     * loot index's rolls, not a single chest's worth for a player to look at.
+     */
+    private static final ThreadLocal<Boolean> COUNTING = ThreadLocal.withInitial(() -> false);
 
     private LootRolls() {
     }
@@ -55,6 +50,26 @@ public final class LootRolls {
     /** Whether this thread is rolling a table for JES. */
     public static boolean rolling() {
         return ROLLING.get();
+    }
+
+    /**
+     * Whether this thread is rolling a table for JES to count what it gives. Work that only changes
+     * a rolled stack's NBT can be left out of these, as only which items come out, how many and their
+     * enchantments and potions are counted (TierifyAttributesMixin).
+     */
+    public static boolean counting() {
+        return COUNTING.get();
+    }
+
+    /**
+     * One roll of {@code table} with this seed, made as the odds and the loot index make theirs, in
+     * the level they're made in. For checks that compare these rolls with the game's own.
+     */
+    public static List<ItemStack> countedRoll(ServerLevel level, LootTable table, long seed) {
+        LootParams params = chestParams(level);
+        List<ItemStack> rolled = new ArrayList<>(asCount(() -> table.getRandomItems(params, seed)));
+        rolled.removeIf(stack -> !stack.isEmpty() && RemovedItems.removed(stack.getItem()));
+        return rolled;
     }
 
     /**
@@ -82,6 +97,17 @@ public final class LootRolls {
             return roll.get();
         } finally {
             ROLLING.set(before);
+        }
+    }
+
+    /** Runs {@code roll} as one of JES's rolls that count what a table gives. */
+    private static <T> T asCount(Supplier<T> roll) {
+        boolean before = COUNTING.get();
+        COUNTING.set(true);
+        try {
+            return asRoll(roll);
+        } finally {
+            COUNTING.set(before);
         }
     }
 
@@ -125,7 +151,8 @@ public final class LootRolls {
                 table.fill(container, chestParams(level), seed);
                 List<ItemStack> out = new ArrayList<>(size);
                 for (int i = 0; i < size; i++) {
-                    out.add(container.getItem(i).copy());
+                    ItemStack stack = container.getItem(i);
+                    out.add(stack.isEmpty() || RemovedItems.removed(stack.getItem()) ? ItemStack.EMPTY : stack.copy());
                 }
                 return out;
             }));
@@ -223,15 +250,23 @@ public final class LootRolls {
             Map<Item, Integer> counts = new HashMap<>();
             Map<Item, ItemStack> examples = new HashMap<>();
             Map<Item, Map<String, Integer>> variants = new HashMap<>();
+            // The first stack of each kind of each item in this roll, which counts once however many come.
+            Map<Item, Map<String, ItemStack>> kinds = new HashMap<>();
             try {
-                List<ItemStack> rolled = asRoll(() -> table.getRandomItems(params, seed));
+                List<ItemStack> rolled = asCount(() -> table.getRandomItems(params, seed));
                 for (ItemStack stack : rolled) {
-                    if (stack.isEmpty()) {
+                    if (stack.isEmpty() || RemovedItems.removed(stack.getItem())) {
                         continue;
                     }
                     counts.merge(stack.getItem(), stack.getCount(), Integer::sum);
                     examples.computeIfAbsent(stack.getItem(), item -> stack.copyWithCount(1));
-                    readVariants(stack, variants.computeIfAbsent(stack.getItem(), item -> new HashMap<>()));
+                    Map<String, Integer> of = ItemKinds.of(stack);
+                    Map<String, Integer> seen = variants.computeIfAbsent(stack.getItem(), item -> new HashMap<>());
+                    Map<String, ItemStack> firsts = kinds.computeIfAbsent(stack.getItem(), item -> new HashMap<>());
+                    of.forEach((kind, level) -> {
+                        seen.merge(kind, level, Math::max);
+                        firsts.computeIfAbsent(kind, k -> stack.copyWithCount(1));
+                    });
                 }
             } catch (RuntimeException | LinkageError | StackOverflowError e) {
                 // Into the game's log once per table, with what was thrown, so a player's log names the
@@ -248,28 +283,9 @@ public final class LootRolls {
                 LootOdds.Row row = rows.computeIfAbsent(item, i -> new LootOdds.Row(examples.get(i)));
                 row.record(count);
                 variants.get(item).forEach(row::variant);
+                kinds.get(item).forEach(row::kind);
             });
         }
-    }
-
-    /** Puts the enchantments and potion a rolled stack came with in {@code into}, each at the highest level seen. */
-    private static void readVariants(ItemStack stack, Map<String, Integer> into) {
-        //? if >=1.21 {
-        /*for (Object2IntMap.Entry<Holder<Enchantment>> e : EnchantmentHelper.getEnchantmentsForCrafting(stack).entrySet()) {
-            e.getKey().unwrapKey().ifPresent(key -> into.merge("enchantment:" + Ids.of(key), e.getIntValue(), Math::max));
-        }
-        PotionContents potion = stack.get(DataComponents.POTION_CONTENTS);
-        if (potion != null) {
-            potion.potion().flatMap(Holder::unwrapKey).ifPresent(key -> into.merge("potion:" + Ids.of(key), 0, Math::max));
-        }
-        *///?} else {
-        EnchantmentHelper.getEnchantments(stack).forEach((enchantment, enchantmentLevel) ->
-                into.merge("enchantment:" + BuiltInRegistries.ENCHANTMENT.getKey(enchantment), enchantmentLevel, Math::max));
-        Potion potion = PotionUtils.getPotion(stack);
-        if (potion != Potions.EMPTY) {
-            into.merge("potion:" + BuiltInRegistries.POTION.getKey(potion), 0, Math::max);
-        }
-        //?}
     }
 
     // Deliberately no origin. These rolls aren't for a chest anywhere, so any origin would be a made-up

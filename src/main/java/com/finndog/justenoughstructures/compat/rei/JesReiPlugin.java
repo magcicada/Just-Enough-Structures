@@ -70,8 +70,9 @@ public class JesReiPlugin implements REIClientPlugin {
             @Override
             public Optional<List<FoundInDisplay>> getRecipeFor(EntryStack<?> entry) {
                 if (ChestLootTabs.showsOwn() && entry.getValue() instanceof ItemStack stack) {
-                    List<FoundInDisplay> found = byItem.get(stack.getItem());
-                    if (found != null) {
+                    // The rows that give that potion or named book, as EMI and JEI match them.
+                    List<FoundInDisplay> found = byItem.getOrDefault(stack.getItem(), List.of()).stream().filter(d -> d.recipe().gives(stack)).toList();
+                    if (!found.isEmpty()) {
                         return Optional.of(found);
                     }
                     if (waitingFor(stack)) {
@@ -95,6 +96,15 @@ public class JesReiPlugin implements REIClientPlugin {
         }
         listening = true;
         ClientRequests.onEachIndex(JesReiPlugin::arrived);
+        // On leaving a world its rows go, so the next world's early index isn't taken for a later one of the same.
+        ClientRequests.onReset(JesReiPlugin::forget);
+        // A build that fails sends nothing more, so REI takes the latest early index then.
+        ClientRequests.onIndexStopped(() -> {
+            LootIndex latest = ClientRequests.latestIndex();
+            if (latest != null) {
+                arrived(latest);
+            }
+        });
         ClientRequests.wantIndex();
         if (ClientRequests.indexReady()) {
             arrived(ClientRequests.index().join());
@@ -123,13 +133,37 @@ public class JesReiPlugin implements REIClientPlugin {
         return FoundInReiCategory.firstRow;
     }
 
+    /** Whether REI shows the newest loot index the client has, finished. Test hook for the scripted scenarios. */
+    public static boolean showsLatestIndex() {
+        LootIndex latest = ClientRequests.latestIndex();
+        return latest != null && !ClientRequests.indexFilling() && latest.equals(INDEX.shown());
+    }
+
+    /** How many Found in structures rows REI is given for a looked-up stack. Test hook for the scripted scenarios. */
+    public static long foundInFor(ItemStack stack) {
+        return byItem.getOrDefault(stack.getItem(), List.of()).stream().filter(d -> d.recipe().gives(stack)).count();
+    }
+
     /** Opens REI on how to get an item, at the structures it's found in. Test hook for the scripted scenarios. */
     public static void showFoundIn(ItemStack stack) {
         ViewSearchBuilder.builder().addRecipesFor(EntryStacks.of(stack)).setPreferredOpenedCategory(FOUND_IN).open();
     }
 
+    /** Forgets the index and rows of the world left. */
+    private static void forget() {
+        INDEX.showing(null);
+        INDEX.coming(null);
+        all = List.of();
+        byItem = Map.of();
+    }
+
     private static void arrived(LootIndex index) {
         if (!INDEX.isNew(index)) {
+            return;
+        }
+        // While the rest is built the server sends what it has so far now and then. REI has the first of
+        // those and then waits for the finished one, rather than rebuilding every row each time.
+        if (INDEX.waitsForFinished(ClientRequests.indexEarly(), ClientRequests.indexFailed())) {
             return;
         }
         List<FoundInDisplay> displays = FoundInRecipe.fromIndex(index, StructureNames::structure).stream().map(FoundInDisplay::new).toList();
